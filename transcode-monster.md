@@ -17,20 +17,22 @@ A universal video transcoding script with intelligent automatic detection for se
 - **Bulk movie processing**: Process multiple movies in one directory without manual intervention
 - **Hybrid encoding**: Stays on hardware (VAAPI) for speed and only falls back to software (x265) when the hardware genuinely can't handle the source
 - **Smart deinterlacing**: Detects interlacing and telecine, then inverse-telecines film and deinterlaces true video, handling discs that mix the two in a single title
-- **Verified telecine detection**: Confirms 3:2 pulldown at any resolution by trial-matching the cadence, and recognizes film whose cadence is too broken to decimate so it keeps its native rate instead of being resampled into judder
-- **Measured field order**: Resolves top/bottom field order by deinterlacing both ways and keeping whichever leaves less combing, overriding container tags where they disagree; sources with no consistent field order are detected and held to frame-rate output
+- **Verified telecine detection**: Confirms 3:2 pulldown at any resolution by trial-matching the cadence at both field orders, and recognizes film whose cadence is too broken to decimate so it keeps its native rate instead of being resampled into judder
+- **Measured field order**: Resolves top/bottom field order by measurement — for deinterlacing, by deinterlacing both ways and keeping whichever leaves less combing; for inverse telecine, by field matching both ways — overriding container tags where they disagree; sources with no consistent field order are detected and held to frame-rate output
 - **Automatic filter selection**: Profiles each source and picks the deinterlacer that suits it, falling back gracefully when a filter or its weights are unavailable
 - **Color space handling**: Preserves HDR, converts legacy formats (BT.601 for SD, BT.709 for HD), and tags untagged sources with the correct standard so players don't guess
 - **Multi-episode files**: Automatically splits by chapters for disc rips with multiple episodes
 - **Audio/subtitle management**: Language filtering, format conversion, disposition handling
 - **Copy-only (remux) mode**: Restructure track selection, dispositions, and naming without re-encoding, for sources that are already well-encoded but badly mastered or named
+- **Safe for unattended runs**: Atomic `.part` outputs, a one-shot software retry when a hardware encode fails, a non-zero exit status on any failure (including finding nothing to do), and refusal to write into the tree being scanned
 - **Configurable**: Config file + CLI arguments for full control
 
 ## Dependencies
-- `bash` - The script is written in bash for simplicity, and we use its built-in error handling
+- `bash` - The script is written in bash for simplicity, and we use its built-in error handling (bash 4.3+)
+- `awk` - Any POSIX awk (mawk, Debian's default, is fine), for parsing ffprobe output
 - `bc` - For doing advanced things like automatically calculating whether or not a series is broken up by chapter or by file
 - `ffmpeg` - The latest version available to you, e.g. with a rolling distro like `arch` or utilizing the [deb-multimedia](https://www.deb-multimedia.org/) repository for Debian.
-- `VA-API`_(optional)_ -  Use your GPU to give you a massive encoding speedup (usually available through packages like `mesa-va-drivers` or `va-driver-all`)
+- `VA-API`_(optional)_ -  Use your GPU to give you a massive encoding speedup (usually available through packages like `mesa-va-drivers` or `va-driver-all`). `vainfo` (package `vainfo`) is needed for automatic encoder selection; without it, auto mode encodes in software
 - Adequate permissions - The user you're leveraging for transcoding needs the correct privileges. Typically this means membership in the `video` or `render` group.
 
 ## Quick Start
@@ -57,6 +59,33 @@ Overwrite existing files:
 transcode-monster.sh -o "/path/to/source/" "/path/to/output/"
 ```
 
+Name the output directory explicitly (every positional argument is then a source):
+```bash
+transcode-monster.sh -O "/path/to/output/Firefly/" /path/to/rips/Firefly/S1D*
+```
+
+### Source and Output Arguments
+
+Without `-O`, the output directory is worked out from the positional arguments:
+
+- **Two arguments**: the second is the output directory, unless it is an existing
+  file (`ep1.mkv ep2.mkv` is two sources).
+- **Three or more** (typically an unquoted glob): the last is the output only when
+  it is an existing directory and everything before it is a file, so
+  `/rips/ep_*.mkv /out` works.
+- **Anything else is refused** as ambiguous. A glob of *directories*
+  (`/rips/Show/S1D*`) used to have its last disc silently taken as the output
+  directory; now the script asks for `-O`.
+
+`-O`/`--output-dir` removes the guesswork, and `--` ends option parsing for source
+paths that begin with `-`. The default output directory is `~/Videos` (or
+`OUTPUT_DIR` in the config).
+
+Two guards protect sources. In directory mode the output may not be the source
+directory or anywhere inside it: a rerun rescans the source, and finished
+`Show - S01E01.mkv` files parse as real episodes. In any mode, an output whose path
+is the same as the file it is made from is skipped rather than written over it.
+
 ### Installation
 
 ```bash
@@ -73,15 +102,23 @@ transcode-monster.sh --version
 Create `~/.config/transcode-monster.conf` for persistent settings. Here is my own config for reference:
 
 ```bash
-# Max bframes for compression. Playback even works great on Raspberry Pi4
-# NOTE: Has no effect when VIDEO_CODEC="hevc_vaapi" on AMD GPUs, since B-frames
-# are unsupported in AMD HEVC hardware encoding across all VCN generations.
-# Only takes effect with libx265 (software encoding).
+# Max bframes for compression (default 0). Playback even works great on Raspberry Pi4
+# NOTE: Has no effect on hevc_vaapi with AMD GPUs, since B-frames are
+# unsupported in AMD HEVC hardware encoding across all VCN generations.
+# Takes effect on files that go to libx265 (software encoding or fallback).
 BFRAMES="4"
 # Prefer the source media's native language over dubs in our default language.
 PREFER_ORIGINAL="true"
-# Default to hardware encoding, even if the source media has weird or missing color metadata. Fallback manually with the `-c libx265` flag.
-VIDEO_CODEC="hevc_vaapi"
+```
+
+`VIDEO_CODEC` is left at its default, `auto`. That stays on hardware wherever
+`vainfo` confirms the GPU can encode the source, and retries any file whose
+hardware encode fails in software. Auto mode needs `vainfo` to see the device: if
+it can't, every file goes to software and the run starts with a note saying so.
+Check with:
+
+```bash
+vainfo --display drm --device /dev/dri/renderD128 | grep -E 'HEVCMain10\s*:\s*VAEntrypointEncSlice'
 ```
 
 ## Common Use Cases
@@ -114,6 +151,12 @@ and naming — without re-encoding, so the Dolby Vision layer survives intact:
 transcode-monster.sh -t movie -n "Blade Runner 2049" --copy-only "/rips/br2049.mkv" "/output/"
 ```
 
+**HDR on the software path:** `--codec libx265` (or a software retry) carries HDR
+through as well as VAAPI does: BT.2020/PQ/HLG tags come from the source, and HDR10
+sources also get their mastering-display and content-light-level metadata passed
+to x265. Earlier versions hardcoded BT.709 tags into the x265 parameters, which
+labelled software-encoded HDR as SDR.
+
 ### Bulk Movie Processing
 
 Process multiple movies in one directory:
@@ -126,6 +169,19 @@ transcode-monster.sh --bulk-movies "/path/to/movies/rips/" "/output/"
 transcode-monster.sh --bulk-movies "/path/to/Star Wars/Laserdisc/" "/output/Movies/"
 # Outputs: Star Wars Episode 1 - The Phantom Menace.mkv, etc.
 ```
+
+### Blu-ray Folders (BDMV)
+
+Pointing the script at a disc folder with a `BDMV/STREAM` structure collects every
+m2ts title of at least `BD_MIN_DURATION` (15 minutes). If one title clearly
+dominates (an hour or more, and at least twice the next-longest), the disc is
+treated as a film and that title is encoded, named after the disc folder.
+Otherwise it is treated as a disc of episodes. `-t movie` and `-t series` override
+the guess.
+
+Films authored with seamless branching are spread across several m2ts files and
+stitched together by a playlist; encoding the m2ts files individually gives you
+fragments. Rip those with MakeMKV instead.
 
 ### Anime / Foreign Content
 
@@ -186,6 +242,66 @@ transcode-monster.sh -q 18 "/path/to/source/" "/output/"
 transcode-monster.sh -q 24 "/path/to/source/" "/output/"
 ```
 
+### Target Bitrate
+
+Constant quality (`-q`) is the right default for an archive: every title gets the
+same quality, and the bitrate follows the content. When you already know the rate
+a particular title needs, from earlier experiments say, `--bitrate` targets an
+average instead (it overrides `-q`):
+
+```bash
+transcode-monster.sh -t movie --bitrate 8M "/path/to/No Country For Old Men (2007)/" "/output/"
+```
+
+- **libx265** runs **two passes**. Pass 1 analyses the whole encode, and pass 2
+  spends the budget where the analysis says it's needed, so the average is both
+  accurate and well distributed. It takes roughly 1.5–2× the time of one pass.
+  The statistics files sit beside the output while it encodes and are removed
+  afterwards (or on interrupt). The cutree file can run to gigabytes on a feature
+  film, which is why they don't go in `/tmp`.
+- **hevc_vaapi** has no two-pass mode, so it uses **single-pass VBR** with peaks up
+  to twice the target. Over a feature-length encode the average lands close, but
+  bits can't be moved from easy scenes to hard ones the way two-pass or constant
+  quality does. On hardware, a hand-tuned `-q` is usually the better way to land
+  near a known-good rate.
+
+### Target File Size
+
+For a copy that has to fit somewhere, such as a thumbdrive for distribution,
+`--target-size` makes the whole output file fit a size (movie mode only):
+
+```bash
+transcode-monster.sh -t movie --codec libx265 --target-size 7.5G "/path/to/film/" "/media/usb/"
+```
+
+Sizes are binary with `K/M/G/T` (`7.5G` = 7.5 GiB, as `ls -h` and `df -h` show)
+and decimal with `KB/MB/GB/TB` (`4GB` = 4,000,000,000 bytes, as drives are
+labelled).
+
+Everything except the video is predicted from the source: copied tracks from the
+per-track byte counts MakeMKV and mkvmerge write (exact), re-encoded audio from its
+bitrate, and FLAC-converted PCM from the PCM size (an upper bound). The video gets
+what's left, less a 1.5% margin for container overhead and rate-control error,
+and is encoded as with `--bitrate`. After the encode the script reports the actual
+size against the target.
+
+- **libx265** (two-pass) is the reliable way to hit the size.
+- **hevc_vaapi** is allowed but **best effort**: hardware rate control may land
+  over or under, and the script says so before and after the encode.
+- A copied track with no size metadata (common in MKVs written by ffmpeg rather
+  than MakeMKV) can't be predicted, so the run stops and suggests `--bitrate`.
+- Not available in series mode, with `--copy-only`, or together with `--bitrate`.
+
+For a distribution copy, also consider `AUDIO_COPY_FIRST=false`: a copied TrueHD
+or DTS-HD primary track can take several GB of the budget, and the device the
+drive ends up in may not play it.
+
+Adaptive inverse telecine outputs variable frame rate, while rate control budgets
+bits per frame at the nominal 29.97 fps, so a plain target would come out about
+20% low. Two-pass corrects this exactly from pass 1's frame count. On hardware the
+target is scaled by 5:4, which is exact for pure film and runs a little high on a
+mixed film/video source.
+
 ### Dry Run
 
 Preview what will be processed without encoding:
@@ -224,8 +340,12 @@ frame, since the video isn't being re-encoded.
 
 ### Interlacing Detection
 
-The script samples frames at multiple points and applies a deinterlacer when more
-than 5% of sampled frames show interlacing. The threshold is low so that partly
+The script samples 500 frames at each of four points (20/40/60/80%) and applies a
+deinterlacer when more than 5% of sampled frames show interlacing. The same decode
+feeds telecine detection and the deinterlacer's motion profile: a standard and a
+high-sensitivity `idet` run in series on each sample, so the three decisions cost
+one pass instead of three. The analysis runs once per source file and is reused
+for every chapter-split episode of that file and for a software retry. The threshold is low so that partly
 interlaced sources — progressive film with interlaced titles or optical effects,
 for instance — are still handled.
 
@@ -237,15 +357,18 @@ masters carry a single tag while their actual field order varies by segment.
 
 Three outcomes:
 
-- **Consistent** — one order wins across sample points. It is used for both
-  deinterlacing and field matching, overriding the container tag if they differ.
+- **Consistent** — one order wins across sample points. It is used for
+  deinterlacing, overriding the container tag if they differ. (Field matching for
+  inverse telecine measures its own order; see below.)
 - **Inconsistent** — the winner changes between sample points, so the source has
   no single field order. The majority order is used and output is forced to
   frame rate.
 - **Unverifiable** — too few sample points separate the two orders meaningfully.
   The container tag is used and output is forced to frame rate.
 
-Frame rate is forced in the latter two cases. An unverified field order costs
+Frame rate is forced in the latter two cases, and also when `--force-deinterlace`
+is used and the order can't be verified — a forced source is usually tagged
+progressive, so its tag says nothing about order. An unverified field order costs
 only some vertical softness at frame rate, but at field rate it emits each frame's
 two fields in reversed temporal order, and motion repeatedly advances and snaps
 back.
@@ -282,6 +405,14 @@ Film inverts cleanly because its fields were split from whole frames and can be
 paired back up; interlaced video has no clean pairing to recover, so its combing
 survives the attempt.
 
+**Field-matching order is measured, not read from the container.** Every trial
+runs at both field orders in one decode and keeps whichever reconstructs better.
+That order is used by the real fieldmatch and its cleanup deinterlacer (the
+container tag only breaks ties). Matching at the wrong order fails to pair fields,
+which leaves the residual combing high, so a telecined DVD with a mislabelled field
+order used to be misread as true video and bobbed to 60p. Sources with a strong
+cadence, and `--force-ivtc`, get a quick two-point order check.
+
 When telecine is confirmed, the script inverse-telecines on the CPU
 (`fieldmatch` → `yadif` cleanup of the frames fieldmatch can't match → frame
 decimation), then hands the progressive result to the encoder.
@@ -292,7 +423,11 @@ duplicate frames have to go. Two strategies:
 - `adaptive` (default): `mpdecimate` + variable frame rate. Drops only true
   duplicates, so cleanly-telecined film lands at 23.976 while interlaced
   video/effects stretches (common in anime OVAs) keep their unique frames at
-  ~29.97 — no judder on mixed-cadence sources.
+  ~29.97 — no judder on mixed-cadence sources. The decimator is capped at one drop
+  in five (`max=-5`), the 3:2 duplicate spacing. Uncapped, it drops every frame
+  that differs only slightly from the last kept one, so slow fades and slow pans
+  were decimated into visible steps (a 300-frame slow fade kept 19 frames uncapped
+  and 240 capped).
 - `fixed`: classic `decimate` + 23.976 CFR. An exact 1-in-5 drop, best for
   uniformly-telecined film and for players that require a constant frame rate,
   but it judders on mixed-cadence material. It also makes residual combing in the
@@ -337,8 +472,11 @@ Automatically detects and removes black bars:
 - Samples at 25%, 50%, 75% through file
 - Uses the least aggressive crop (preserves most content)
 - Rounds dimensions to 16-pixel boundaries for encoder efficiency
-- Forces crop **offsets** to even values, so chroma siting and field parity stay
-  correct on 4:2:0 sources (an odd offset would shift color planes or swap fields)
+- Forces crop **offsets** to even values, so 4:2:0 chroma stays aligned with luma
+- Applies the crop **after** inverse telecine / deinterlacing. On interlaced
+  4:2:0, chroma rows alternate between fields, so even an even vertical offset (2
+  mod 4) used to pair each field's luma with the other field's chroma, which shows
+  up as color ghosting on motion
 
 Disable if needed:
 ```bash
@@ -361,8 +499,8 @@ govern the **deinterlace** path; telecined film is handled by `--ivtc-mode`.
 
 ### Filter Selection (`--deinterlacer`)
 
-`auto` (default) profiles the source with a single `idet` pass and chooses from
-the fraction of frames showing combing, which serves as a motion proxy:
+`auto` (default) chooses from the fraction of frames showing combing across the
+shared four-point `idet` survey, which serves as a motion proxy:
 
 - **At or above `AUTO_DEINT_MOTION_PCT` (85%)** — nnedi. Near-total combing means
   the whole frame is in motion: a pan, a scroll, or a camera move. A
@@ -538,6 +676,10 @@ For optimal automatic detection, organize ripped discs using this structure:
 ├── Season 2/Disc 1/
 └── Season 2/Disc 2/
 ```
+Point the script at the show folder for every season, or at a single
+`Season N/` folder for just that season (its `Disc N/` subfolders are picked up,
+and the show name comes from the folder above). This layout was documented in
+earlier versions but not actually handled.
 
 **Flat directories (season in the filename)**:
 
@@ -574,7 +716,9 @@ S1D1/
 
 The script automatically:
 - Detects season numbers from filenames, then disc/season directory names
-- Sorts episodes by disc, then by episode number
+- Sorts episodes by disc, then by episode number (numerically, so `S1D10` comes
+  after `S1D2`, including when unparseable `title_tNN` files are numbered by
+  position)
 - Numbers episodes by their parsed value when those are unambiguous (so a season
   with a missing episode keeps its canonical numbering), falling back to
   sequential position when numbers are absent, duplicated, or synthetic (e.g.
@@ -618,10 +762,12 @@ triggers are capability blockers, not quality preferences:
 
 - **Bit depth the GPU can't encode** (e.g. 12-bit, or 10-bit on a backend
   `vainfo` reports no support for)
-- **Non-4:2:0 chroma** (4:2:2 / 4:4:4), which AMD/Intel HEVC encoders don't take
-- **`dvvideo`** and similar formats that have no usable hardware path
+- **No HEVC encode support at all** on the device
+- **`dvvideo`**, which has known hardware encoding issues
 
-Resolution and color metadata don't affect encoder choice: SD encodes on
+Resolution, chroma format and color metadata don't affect encoder choice. 4:2:2 and
+4:4:4 sources are converted to 4:2:0 at the end of the CPU filter chain, before
+`hwupload`: SD encodes on
 hardware as readily as HD, and color is handled by tagging the output (see
 [Color Space](#color-space)) rather than by switching encoders. Interlaced and
 telecined sources also stay on hardware — the deinterlace/IVTC filtering runs on
@@ -637,6 +783,31 @@ transcode-monster.sh --codec libx265 "/path/to/source/"
 # Force hardware encoding (fastest)
 transcode-monster.sh --codec hevc_vaapi "/path/to/source/"
 ```
+
+### Hardware Capability Detection
+
+`vainfo` is queried once per run, against the configured `--device` (plain
+`vainfo` reports the default device, which on a two-GPU host may not be the one
+encoding). The check looks for an HEVC **encode** entrypoint at the bit depth that
+will actually be encoded, after the 8→10 upgrade or 12→10 downgrade. Matching the
+profile name alone isn't enough, because vainfo also lists decode-only profiles: a
+GPU that can decode Main10 but not encode it (Polaris, for example) used to pass
+the check and then fail on every upgraded file. If vainfo is missing or reports
+nothing for the device, auto mode encodes in software.
+
+Some GPUs (Intel Arc among them) only offer HEVC encode through the low-power
+entrypoint. `VAAPI_LOW_POWER="auto"` (the default) passes `-low_power 1` exactly
+when vainfo shows that is the only option; `true`/`false` force it.
+
+### Software Retry
+
+If a hardware encode fails, typically because the source changes parameters
+mid-file and a filtergraph ending in `hwupload` can't reinitialize, that file is
+rebuilt for libx265 and retried once. This happens in movie mode as well as
+series mode, and also when `VIDEO_CODEC="hevc_vaapi"` is set explicitly. Earlier
+versions rebuilt the same hardware command in that case. The retry reuses the
+cached analysis, so it costs only the encode. The run summary reports how many
+files fell back.
 
 ### Hardware Encoding Quality
 
@@ -713,6 +884,25 @@ This selects:
 - Default language (eng) subtitles
 - Skips foreign dubs
 
+### AAC Profile
+
+`AUDIO_PROFILE="auto"` (the default) picks the profile per track from bitrate per
+channel. HE-AAC's SBR synthesizes the top octave from a parametric description,
+which is a large win at low rates per channel and a loss once there are enough
+bits to code that band properly:
+
+| Layout | Default bitrate | Per channel | Profile |
+|---|---|---|---|
+| Mono | 96k | 96k | AAC-LC |
+| Stereo | 128k | 64k | AAC-LC |
+| 5.1 | 192k | 32k | HE-AAC |
+| 7.1 | 256k | 32k | HE-AAC |
+
+The boundary is `AUDIO_HE_MAX_KBPS_PER_CHANNEL` (default 48). Set `AUDIO_PROFILE`
+to `aac_he`, `aac_low` or `aac_he_v2` to force one profile for every re-encoded
+track. Non-LC profiles exist only in libfdk_aac, so with any other AAC encoder
+`auto` passes no profile.
+
 ### Secondary Track Passthrough
 
 The primary audio track is always copied as-is. For secondary tracks, anything
@@ -727,13 +917,21 @@ AUDIO_PASSTHROUGH_CODECS="opus aac mp3 vorbis"
 
 Values are ffprobe `codec_name` strings, space-separated. Space-heavy lossy
 formats (`ac3`, `eac3`, `dts`) are deliberately omitted so they still get
-downsized to HE-AAC; add them to the list if you'd rather keep them bit-for-bit.
+downsized to AAC; add them to the list if you'd rather keep them bit-for-bit.
 Lossless secondary tracks (FLAC, TrueHD, DTS-HD, PCM) are intentionally absent:
 they're meant to be re-encoded.
 
 ### Subtitle Selection
 
-Subtitles in `LANGUAGE` are kept and converted to MKV-compatible formats. Which
+Subtitles in `LANGUAGE` are kept. Codecs Matroska carries (SRT, ASS/SSA, PGS,
+VobSub, DVB) are copied, text formats it doesn't (`mov_text`, WebVTT, raw text) are
+converted to SRT, and everything else is dropped with a note naming the codec:
+closed captions, teletext, TTML (ffmpeg has no TTML decoder), BD TextST, ARIB. The
+list names codecs known to work rather than ones known to fail, because an unknown
+codec passed through as "copy" makes the muxer reject the whole encode.
+
+Attachments are carried over, above all the fonts that ASS subtitle tracks are
+styled with. Which
 track gets enabled by default depends on the audio language of the file:
 
 - **Foreign audio** (e.g. a Japanese film, or `--original-lang` mode): a *full*
@@ -788,8 +986,10 @@ and what players rely on:
 - **Subtitles**: at most one track is enabled, per the rules above; forced tracks
   get `default+forced`.
 
-Flags are set relative (`+default`), so other dispositions on a stream —
-commentary, original, hearing-impaired — survive.
+Flags are set relative (`+default` / `-default`) on every stream type, so other
+dispositions — commentary, original, hearing-impaired, and the forced flag on a
+forced track that wasn't picked — survive. Subtitle flags were previously set
+absolutely, which wiped them.
 
 ## Advanced Options
 
@@ -839,6 +1039,10 @@ transcode-monster.sh -s 2 "/path/to/source/" "/output/"
 # Process only season 1, episode 3
 transcode-monster.sh -s 1 -e 3 "/path/to/source/" "/output/"
 ```
+
+`-e` selects one regular episode. OVAs are never "episode N", so a `-e` run
+leaves them alone. Dry runs apply the same filter, and the example command they
+print is for the selected episode.
 
 ### B-frames
 
@@ -975,6 +1179,26 @@ Disable automatic crop:
 transcode-monster.sh --no-crop "/path/to/source/"
 ```
 
+### Output Names
+
+`SAFE_FILENAMES="true"` (default) keeps output names storable by Windows/SMB
+clients: `: ` becomes ` - ` (so a metadata title "Title: Subtitle" becomes
+"Title - Subtitle"), a lone `:` becomes `-`, `? * " < > | \` are removed, and a
+trailing dot is dropped. Over Samba these characters otherwise come back as mangled
+8.3-style names. Set it to `false` to keep them.
+
+### Locale
+
+The script pins `LC_NUMERIC=C` for itself. Under a comma-decimal locale, bash's
+`printf` used to reject values like the default `QUALITY="20.6"`, which aborted
+every VAAPI encode.
+
+### Exit Status
+
+The script exits non-zero on any failure, with ffmpeg's own status when an encode
+fails. Finding nothing to process is also a failure, so a wrapper or scheduled job
+notices a directory layout the script didn't understand.
+
 ### "Stream map '0:a:N' matches no streams" on TS/VOB Sources
 
 Fixed in 1.28.1. ffprobe lists a stream twice on MPEG-TS — once nested under its
@@ -985,8 +1209,10 @@ section, so MakeMKV rips never triggered it.
 
 If you're extending the script, note that `-show_entries stream=...` cannot avoid
 this: it matches sections by name, and the nested per-program section is also
-named `stream`. Use `-show_streams` and count `[STREAM]` markers, as
-`count_streams()` does.
+named `stream`. The script now reads each file once, with `-show_format
+-show_streams -show_chapters`, into a per-run cache, and every per-track lookup
+(counts, languages, titles, dispositions) indexes that. Use `probe_value`,
+`probe_count` and `probe_list` rather than calling ffprobe directly.
 
 ### Hardware Encoding Has Artifacts
 
@@ -1035,18 +1261,20 @@ Full list of config file options (`~/.config/transcode-monster.conf`):
 
 ```bash
 # Video encoding
-VIDEO_CODEC="auto"              # auto, hevc_vaapi, libx265
+VIDEO_CODEC="auto"              # auto (hardware unless the GPU can't encode the source), hevc_vaapi, libx265
 QUALITY="20.6"                  # CRF/CQP value
+VIDEO_BITRATE=""                # e.g. "8M": average-bitrate target instead of QUALITY (two-pass x265 / VBR VAAPI)
 PRESET="medium"                 # x265 preset
 X265_TUNE=""                    # fastdecode, grain, animation, etc.
-BFRAMES="4"                     # Number of B-frames
+BFRAMES="0"                     # Number of B-frames (libx265 only on AMD)
 DEINTERLACER="auto"            # auto (profile the source and pick), bwdif, nnedi, yadif
 AUTO_DEINT_MOTION_PCT=85       # combed% at or above which auto selects nnedi
 DEINTERLACE_RATE="auto"        # auto, field, frame (deinterlace path only)
 
 # Hardware encoding
 VAAPI_DEVICE="/dev/dri/renderD128"
-VAAPI_COMPRESSION_LEVEL="4"    # 0-7 for Intel VAAPI
+VAAPI_COMPRESSION_LEVEL="4"    # 0-7; meaningful on Intel, ~1% on AMD Mesa 25.2+
+VAAPI_LOW_POWER="auto"         # auto (low-power only when it's the only HEVC encoder), true, false
 
 # Bit depth
 UPGRADE_8BIT_TO_10BIT="true"
@@ -1054,7 +1282,8 @@ DOWNGRADE_12BIT_TO_10BIT="false"
 
 # Audio
 AUDIO_CODEC="libfdk_aac"
-AUDIO_PROFILE="aac_he"
+AUDIO_PROFILE="auto"            # auto (HE-AAC at low kbps/channel, else LC), aac_he, aac_low, aac_he_v2
+AUDIO_HE_MAX_KBPS_PER_CHANNEL="48"
 AUDIO_FILTER_LANGUAGES="true"
 AUDIO_PASSTHROUGH_CODECS="opus aac mp3 vorbis"  # Secondary tracks in these formats are copied, not re-encoded
 
@@ -1075,10 +1304,10 @@ ADAPTIVE_DEINTERLACE="false"
 ADAPTIVE_INTL_THRES="1.04"     # idet sensitivity for --adaptive-deinterlace; lower catches fainter combing
 FORCE_DEINTERLACE="false"
 DETECT_CROP="true"
-DETECT_PULLDOWN="auto"         # auto (detect at any resolution), true (scan even
+DETECT_PULLDOWN="auto"         # auto (detect at NTSC-family rates), true (scan even
                                # when the rate prior would skip), always (skip
                                # detection, always inverse telecine), false
-IVTC_MODE="adaptive"           # adaptive (mpdecimate + VFR), fixed (decimate + 23.976 CFR)
+IVTC_MODE="adaptive"           # adaptive (capped mpdecimate + VFR), fixed (decimate + 23.976 CFR)
 FIELDMATCH_MODE="pc_n"         # pc_n (standard), pcn_ub (exhaustive match)
 SPLIT_CHAPTERS="auto"          # auto, true, false
 
@@ -1087,6 +1316,7 @@ OUTPUT_DIR="${HOME}/Videos"
 OVERWRITE="false"
 COLORSPACE="auto"              # auto, bt709, bt601, hdr, none
 BULK_MOVIES="false"            # Process all movies in directory
+SAFE_FILENAMES="true"          # Windows/SMB-safe output names (": " -> " - ")
 
 # Process priority
 USE_NICE="true"
@@ -1137,10 +1367,16 @@ transcode-monster.sh -n "The Twilight Zone" -y 1959 "/mnt/rips/TZ/" "/mnt/media/
 transcode-monster.sh --original-lang jpn "/mnt/rips/Cowboy Bebop/" "/mnt/media/Anime/"
 ```
 
-### Noisy Broadcast Tape Source
+### Clean Animation with Pans and Scrolls
 
 ```bash
 transcode-monster.sh --deinterlacer nnedi "/mnt/rips/The Maxx/" "/mnt/media/TV/"
+```
+
+### Noisy Broadcast Tape Source
+
+```bash
+transcode-monster.sh --deinterlacer bwdif "/mnt/rips/broadcast-tape/" "/mnt/media/TV/"
 ```
 
 ### Movie with Custom Quality
@@ -1171,7 +1407,7 @@ transcode-monster.sh -e 1 -d "/mnt/rips/New Show/" "/tmp/preview/"
 
 1. **Use dry run first** (`-d`) to verify detection
 2. **Start with defaults** - they work well for most content
-3. **Use nnedi sparingly** - only for noisy/difficult sources
+3. **Match the deinterlacer to the source** - nnedi for clean, motion-heavy material; bwdif for grainy or heavily compressed sources
 4. **Test one episode** (`-e 1`) before processing entire series
 5. **Keep 10-bit enabled** - better quality, smaller files
 6. **Let auto-detection work** - manual overrides rarely needed

@@ -28,7 +28,17 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="1.28.1"
+SCRIPT_VERSION="1.29.0"
+
+# Pin the numeric locale. bash's printf parses "20.6" through LC_NUMERIC, so
+# under a comma-decimal locale every fractional value (the default QUALITY
+# included) becomes a hard error. LC_ALL would override LC_NUMERIC, so fold it
+# into LC_CTYPE (keeping UTF-8 character handling) and drop it.
+if [[ -n "${LC_ALL:-}" ]]; then
+	export LC_CTYPE="$LC_ALL"
+	unset LC_ALL
+fi
+export LC_NUMERIC=C
 
 # ════════════════════════════════════════════════════════════════════════════
 # DEFAULT SETTINGS (Priority 1: Built-ins)
@@ -43,10 +53,12 @@ NNEDI_WEIGHTS_SHA256="27f382430435bb7613deb1c52f3c79c300c9869812cfe29079432a9c82
 # Hardware acceleration
 DEFAULT_VAAPI_DEVICE="/dev/dri/renderD128"
 DEFAULT_VAAPI_COMPRESSION_LEVEL="4"  # 0-7: Trade encoding speed for better compression (0=fast, 7=slow/small)
+DEFAULT_VAAPI_LOW_POWER="auto"  # auto = use the low-power entrypoint only when vainfo shows it is the only HEVC encoder (e.g. Intel Arc), true/false = force
 
 # Video encoding settings
-DEFAULT_VIDEO_CODEC="auto"  # Will choose hevc_vaapi or libx265 based on resolution
+DEFAULT_VIDEO_CODEC="auto"  # auto = hevc_vaapi unless the GPU can't encode the source (bit depth, no HEVC encode, dvvideo), then libx265
 DEFAULT_QUALITY="20.6"  # CQP/CRF value - optimized for 10-bit encoding (use 18-20 for 8-bit)
+DEFAULT_VIDEO_BITRATE=""  # Empty = constant quality (QUALITY). Set (e.g. "8M") to target an average bitrate instead: two-pass on libx265, single-pass VBR on hevc_vaapi
 DEFAULT_PRESET="medium"  # For libx265 (software encoding only) - balanced speed/quality
 DEFAULT_X265_POOLS="+"  # Thread pools for libx265: "+" = auto-detect optimal, or specify count (e.g., "4")
 DEFAULT_X265_TUNE=""  # x265 tuning: "" (none), "fastdecode", "grain", "psnr", "ssim", "zerolatency"
@@ -68,15 +80,21 @@ DEFAULT_UPGRADE_8BIT_TO_10BIT="true"  # Upgrade 8-bit sources to 10-bit for bett
 DEFAULT_DOWNGRADE_12BIT_TO_10BIT="false"  # Downgrade 12-bit sources to 10-bit for compatibility/speed
 DEFAULT_COLORSPACE="auto"  # Color space: auto, bt709, bt601, hdr, or none (disable conversion)
 DEFAULT_BULK_MOVIES="false"  # Process multiple movies in a directory instead of selecting longest
+DEFAULT_SAFE_FILENAMES="true"  # Replace characters Windows/SMB clients can't store (: ? * " < > | \) in output names; ": " becomes " - "
 
 # Audio encoding settings
 DEFAULT_AUDIO_COPY_FIRST="true"  # Copy first audio track
 DEFAULT_AUDIO_CODEC="libfdk_aac"
-DEFAULT_AUDIO_PROFILE="aac_he"
-DEFAULT_AUDIO_BITRATE_MONO="96k"     # HE-AAC transparent for mono
-DEFAULT_AUDIO_BITRATE_STEREO="128k"  # HE-AAC transparent for stereo
-DEFAULT_AUDIO_BITRATE_SURROUND="192k" # HE-AAC for 5.1
-DEFAULT_AUDIO_BITRATE_SURROUND_PLUS="256k" # HE-AAC for 7.1+
+# auto = pick per track from bitrate per channel: HE-AAC where SBR earns its keep
+# (low rates per channel, i.e. the surround defaults), AAC-LC above that, where
+# LC is the transparent choice and SBR only approximates the high band.
+# aac_he / aac_low / aac_he_v2 force a profile for every re-encoded track.
+DEFAULT_AUDIO_PROFILE="auto"
+DEFAULT_AUDIO_HE_MAX_KBPS_PER_CHANNEL="48"  # auto: at or below this many kbps per channel use HE-AAC, above it AAC-LC
+DEFAULT_AUDIO_BITRATE_MONO="96k"     # AAC-LC under auto
+DEFAULT_AUDIO_BITRATE_STEREO="128k"  # AAC-LC under auto
+DEFAULT_AUDIO_BITRATE_SURROUND="192k" # HE-AAC under auto (32k/channel)
+DEFAULT_AUDIO_BITRATE_SURROUND_PLUS="256k" # HE-AAC under auto (32k/channel)
 DEFAULT_AUDIO_FILTER_LANGUAGES="true"  # Filter audio by language (skip foreign overdubs)
 # Secondary audio tracks already in one of these efficient lossy formats are copied
 # through untouched rather than re-encoded to HE-AAC. Re-encoding lossy->lossy only
@@ -126,7 +144,7 @@ AUTO_DEINT_MOTION_PCT=85   # combed% above which the temporal path is mostly una
 DEFAULT_DEINTERLACE_RATE="auto"  # Output rate for the deinterlace path (telecined film is IVTC'd separately, so this only governs true interlaced video). auto = field-rate for NTSC-family video (60i→60p) and frame-rate for PAL/unknown (to avoid double-bobbing 25PsF film); field = always double-rate; frame = always single-rate
 DEFAULT_DETECT_CROP="true"
 DEFAULT_DETECT_PULLDOWN="auto"  # auto = scan at any resolution and let the cadence test decide, true = scan even when the frame-rate prior would skip it, always = skip detection and inverse-telecine unconditionally, false = never inverse telecine
-DEFAULT_IVTC_MODE="adaptive"  # How to drop the pulldown-duplicated frames after inverse telecine. adaptive = mpdecimate + VFR output: drops only true duplicates, so cleanly-telecined film becomes 23.976 while interlaced-video/effects sections (common in anime OVAs) keep their unique frames at ~29.97 with no judder. fixed = classic decimate + 23.976 CFR: exact 1-in-5 drop, best for uniformly-telecined film and players that require constant frame rate, but judders on mixed-cadence sources
+DEFAULT_IVTC_MODE="adaptive"  # How to drop the pulldown-duplicated frames after inverse telecine. adaptive = mpdecimate (capped at one drop in five) + VFR output: drops only true duplicates, so cleanly-telecined film becomes 23.976 while interlaced-video/effects sections (common in anime OVAs) keep their unique frames at ~29.97 with no judder. fixed = classic decimate + 23.976 CFR: exact 1-in-5 drop, best for uniformly-telecined film and players that require constant frame rate, but judders on mixed-cadence sources
 DEFAULT_FIELDMATCH_MODE="pc_n"  # fieldmatch matching thoroughness. pc_n (default) tries the current+next field combinations plus a 5th-field check. pcn_ub additionally tries the previous-field (u/b) combinations — the most exhaustive matcher, which reconstructs more frames across cadence breaks (fewer orphans left for the deinterlacer) at a slightly higher risk of a bad match. Useful on mixed-cadence anime that fights pc_n
 DEFAULT_SPLIT_CHAPTERS="auto"  # auto = split series files whose chapters form a repeating episodic structure, true = force on, false = force off
 DEFAULT_CHAPTERS_PER_EPISODE="auto"  # auto = detect optimal grouping, or specify number
@@ -165,14 +183,145 @@ cleanup_partial_output() {
 		rm -f "$PARTIAL_OUTPUT" 2>/dev/null || true
 		echo -e "${YELLOW}Removed incomplete output: $PARTIAL_OUTPUT${RESET}" >&2
 	fi
+	# Two-pass statistics live beside the scratch file (see build_ffmpeg_command)
+	if [[ -n "${PARTIAL_OUTPUT:-}" ]]; then
+		rm -f "${PARTIAL_OUTPUT}.x265-stats" "${PARTIAL_OUTPUT}.x265-stats.cutree" \
+			"${PARTIAL_OUTPUT}.x265-stats.temp" "${PARTIAL_OUTPUT}.x265-stats.cutree.temp" 2>/dev/null || true
+	fi
 	PARTIAL_OUTPUT=""
 }
 
+# A bitrate string ("8M", "8000k", "8000000", "7.5M") as integer kbps; echoes
+# nothing when it can't be parsed.
+bitrate_to_kbps() {
+	local b="${1,,}" num mult
+	if [[ "$b" =~ ^([0-9]+(\.[0-9]+)?)([km]?)$ ]]; then
+		num="${BASH_REMATCH[1]}"
+		case "${BASH_REMATCH[3]}" in
+			m) mult=1000 ;;
+			k) mult=1 ;;
+			*) mult=0.001 ;;
+		esac
+		printf '%.0f' "$(echo "$num * $mult" | bc -l)"
+	fi
+}
+
+# A size string as bytes. K/M/G/T are binary (what ls -h and df -h show);
+# KB/MB/GB/TB are decimal (what drive labels use). Echoes nothing if invalid.
+size_to_bytes() {
+	local s="${1^^}" num mult
+	if [[ "$s" =~ ^([0-9]+(\.[0-9]+)?)(([KMGT])(I?B)?|([KMGT])B)?$ ]]; then
+		num="${BASH_REMATCH[1]}"
+		case "${BASH_REMATCH[3]}" in
+			"")          mult=1 ;;
+			K|KIB)       mult=1024 ;;
+			M|MIB)       mult=1048576 ;;
+			G|GIB)       mult=1073741824 ;;
+			T|TIB)       mult=1099511627776 ;;
+			KB)          mult=1000 ;;
+			MB)          mult=1000000 ;;
+			GB)          mult=1000000000 ;;
+			TB)          mult=1000000000000 ;;
+			*)           return 0 ;;
+		esac
+		printf '%.0f' "$(echo "$num * $mult" | bc -l)"
+	fi
+}
+
+# Bytes a source stream will occupy if copied, from (in order of trust) the
+# NUMBER_OF_BYTES statistics tag mkvmerge/MakeMKV write, the stream's bit_rate,
+# or the BPS statistics tag. Echoes nothing when the size can't be known.
+#   $2 spec (a:N, s:N), $3 duration in seconds
+stream_bytes() {
+	local input="$1" spec="$2" secs="$3" v
+	v=$(probe_value "$input" "$spec" 'TAG:NUMBER_OF_BYTES*' | tr -dc '0-9')
+	if [[ -n "$v" ]]; then echo "$v"; return; fi
+	v=$(probe_value "$input" "$spec" bit_rate | tr -dc '0-9')
+	[[ -z "$v" ]] && v=$(probe_value "$input" "$spec" 'TAG:BPS*' | tr -dc '0-9')
+	if [[ -n "$v" ]]; then
+		printf '%.0f' "$(echo "$v * $secs / 8" | bc -l)"
+	fi
+}
+
+# Predict the bytes everything except the video will take in the output,
+# from the audio and subtitle options build_ffmpeg_command assembled.
+#   Copied tracks: their source size (exact for MakeMKV/mkvmerge rips).
+#   FLAC-converted PCM: the PCM size — an upper bound, so the file lands under.
+#   Re-encoded audio: bitrate × duration.
+#   Text subtitles of unknown size: ignored (kilobytes; the margin covers them).
+#   Attachments: their stored size.
+# Echoes the byte count, or "unknown <what>" when a track's size can't be
+# predicted (a bitmap subtitle or copied audio track with no size metadata).
+estimate_nonvideo_bytes() {
+	local input="$1" audio_opts="$2" sub_opts="$3" secs="$4"
+	local -a tok=()
+	local total=0 i j n codec rate b in_spec
+
+	read -ra tok <<<"$audio_opts"
+	n=${#tok[@]}
+	for ((i = 0; i < n; i++)); do
+		[[ "${tok[i]}" == "-map" && "${tok[i+1]:-}" == 0:a:* ]] || continue
+		in_spec="${tok[i+1]#0:}"
+		codec="" rate=""
+		for ((j = i + 2; j < n && j < i + 10; j++)); do
+			[[ "${tok[j]}" == "-map" ]] && break
+			[[ "${tok[j]}" == -c:a:* ]] && codec="${tok[j+1]}"
+			[[ "${tok[j]}" == -b:a:* ]] && rate="${tok[j+1]}"
+		done
+		if [[ "$codec" == "copy" || "$codec" == "flac" ]]; then
+			b=$(stream_bytes "$input" "$in_spec" "$secs")
+			if [[ -z "$b" ]]; then
+				echo "unknown audio track ${in_spec#a:} ($(probe_value "$input" "$in_spec" codec_name), no size metadata)"
+				return
+			fi
+		else
+			b=$(printf '%.0f' "$(echo "$(bitrate_to_kbps "$rate") * 1000 * $secs / 8" | bc -l)")
+		fi
+		total=$((total + b))
+	done
+
+	read -ra tok <<<"$sub_opts"
+	n=${#tok[@]}
+	for ((i = 0; i < n; i++)); do
+		[[ "${tok[i]}" == "-map" && "${tok[i+1]:-}" == 0:s:* ]] || continue
+		in_spec="${tok[i+1]#0:}"
+		b=$(stream_bytes "$input" "$in_spec" "$secs")
+		if [[ -z "$b" ]]; then
+			case "$(probe_value "$input" "$in_spec" codec_name)" in
+				subrip|srt|ass|ssa|mov_text|webvtt|text) b=0 ;;
+				*)
+					echo "unknown subtitle track ${in_spec#s:} ($(probe_value "$input" "$in_spec" codec_name), no size metadata)"
+					return
+					;;
+			esac
+		fi
+		total=$((total + b))
+	done
+
+	local nt
+	nt=$(probe_count "$input" t)
+	for ((i = 0; i < nt; i++)); do
+		b=$(probe_value "$input" "t:$i" extradata_size | tr -dc '0-9')
+		total=$((total + ${b:-0}))
+	done
+
+	echo "$total"
+}
+
 # Error handler function
+#   $1 line number, $2 failed command (display), $3 exit code (optional).
+# When called directly rather than from the ERR trap, $? is whatever ran last
+# before the call — usually an assignment, i.e. 0 — so direct callers must pass
+# the real status as $3 or the script exits "successfully" after a failure.
 error_handler() {
 	local exit_code=$?
 	local line_number=$1
 	local failed_command="${2:-}"
+	if [[ -n "${3:-}" ]]; then
+		exit_code="$3"
+	fi
+	# Never report a failure with status 0.
+	[[ "$exit_code" -eq 0 ]] && exit_code=1
 
 	cleanup_partial_output
 
@@ -252,8 +401,16 @@ fi
 # Apply config values (if set)
 VAAPI_DEVICE="${VAAPI_DEVICE:-$DEFAULT_VAAPI_DEVICE}"
 VAAPI_COMPRESSION_LEVEL="${VAAPI_COMPRESSION_LEVEL:-$DEFAULT_VAAPI_COMPRESSION_LEVEL}"
+VAAPI_LOW_POWER="${VAAPI_LOW_POWER:-$DEFAULT_VAAPI_LOW_POWER}"
 VIDEO_CODEC="${VIDEO_CODEC:-$DEFAULT_VIDEO_CODEC}"
 QUALITY="${QUALITY:-$DEFAULT_QUALITY}"
+VIDEO_BITRATE="${VIDEO_BITRATE:-$DEFAULT_VIDEO_BITRATE}"
+# --target-size: whole output file size in bytes (CLI only; movie mode)
+TARGET_SIZE_BYTES=""
+TARGET_SIZE_ARG=""
+# Headroom kept under a --target-size for container overhead and rate-control
+# error, as a fraction.
+TARGET_SIZE_MARGIN="0.015"
 PRESET="${PRESET:-$DEFAULT_PRESET}"
 X265_POOLS="${X265_POOLS:-$DEFAULT_X265_POOLS}"
 X265_TUNE="${X265_TUNE:-$DEFAULT_X265_TUNE}"
@@ -279,10 +436,12 @@ UPGRADE_8BIT_TO_10BIT="${UPGRADE_8BIT_TO_10BIT:-$DEFAULT_UPGRADE_8BIT_TO_10BIT}"
 DOWNGRADE_12BIT_TO_10BIT="${DOWNGRADE_12BIT_TO_10BIT:-$DEFAULT_DOWNGRADE_12BIT_TO_10BIT}"
 COLORSPACE="${COLORSPACE:-$DEFAULT_COLORSPACE}"
 BULK_MOVIES="${BULK_MOVIES:-$DEFAULT_BULK_MOVIES}"
+SAFE_FILENAMES="${SAFE_FILENAMES:-$DEFAULT_SAFE_FILENAMES}"
 
 AUDIO_COPY_FIRST="${AUDIO_COPY_FIRST:-$DEFAULT_AUDIO_COPY_FIRST}"
 AUDIO_CODEC="${AUDIO_CODEC:-$DEFAULT_AUDIO_CODEC}"
 AUDIO_PROFILE="${AUDIO_PROFILE:-$DEFAULT_AUDIO_PROFILE}"
+AUDIO_HE_MAX_KBPS_PER_CHANNEL="${AUDIO_HE_MAX_KBPS_PER_CHANNEL:-$DEFAULT_AUDIO_HE_MAX_KBPS_PER_CHANNEL}"
 AUDIO_BITRATE_MONO="${AUDIO_BITRATE_MONO:-$DEFAULT_AUDIO_BITRATE_MONO}"
 AUDIO_BITRATE_STEREO="${AUDIO_BITRATE_STEREO:-$DEFAULT_AUDIO_BITRATE_STEREO}"
 AUDIO_BITRATE_SURROUND="${AUDIO_BITRATE_SURROUND:-$DEFAULT_AUDIO_BITRATE_SURROUND}"
@@ -316,6 +475,30 @@ SOFTWARE_RETRY="false"
 # Count of episodes that fell back to software, reported in the run summary so a
 # systematically broken hardware path is visible rather than buried in scrollback.
 SOFTWARE_RETRY_COUNT=0
+# Encoder chosen by the most recent build_ffmpeg_command, so the retry logic
+# doesn't have to pattern-match the assembled command line.
+FFMPEG_ENCODER=""
+# First pass of a two-pass libx265 encode (empty for single-pass encodes);
+# built alongside FFMPEG_CMD and run before it.
+FFMPEG_PASS1_CMD=()
+# For a two-pass encode with variable-frame-rate output: what run_built_command
+# needs to correct the pass-2 target once pass 1 has counted the real frames.
+TWO_PASS_VFR_FIX=""   # "TARGET_KBPS NOMINAL_FPS SEGMENT_SECONDS", or empty
+# Per-run caches, filled in the parent shell (helpers run in $() subshells
+# read them but can't write them back):
+#   PROBE_CACHE    file -> ffprobe -show_format -show_streams -show_chapters text
+#   ANALYSIS_CACHE file -> crop + field-processing chain from analyze_video, so
+#                  chapter-split segments and software retries of the same
+#                  source don't repeat a multi-minute analysis
+#   VAINFO_OUTPUT  vainfo for $VAAPI_DEVICE, queried once per run
+declare -A PROBE_CACHE=()
+declare -A ANALYSIS_CACHE=()
+VAINFO_OUTPUT=""
+VAINFO_LOADED="false"
+# Set by normalize_source when the source is a Blu-ray BDMV folder.
+BD_SOURCE="false"
+# Run totals for the exit status: finding nothing to do is a failure.
+EPISODES_FOUND=0
 IVTC_MODE="${IVTC_MODE:-$DEFAULT_IVTC_MODE}"
 FIELDMATCH_MODE="${FIELDMATCH_MODE:-$DEFAULT_FIELDMATCH_MODE}"
 SPLIT_CHAPTERS="${SPLIT_CHAPTERS:-$DEFAULT_SPLIT_CHAPTERS}"
@@ -351,14 +534,23 @@ ${BOLDBLUE}═══════════════════════
 
 ${BOLDBLUE}USAGE${RESET}
   transcode-monster.sh [options] ${YELLOW}<source>${RESET} [${YELLOW}output_dir${RESET}]
+  transcode-monster.sh [options] -O ${YELLOW}output_dir${RESET} ${YELLOW}<source>${RESET}...
 
 ${BOLDBLUE}ARGUMENTS${RESET}
   ${GREEN}source${RESET}                 Source directory or file(s) to transcode
   ${GREEN}output_dir${RESET}             Output directory (default: ${DEFAULT_OUTPUT_DIR})
 
+  Without -O, a second positional argument is the output directory (unless
+  it is an existing file). With three or more, the last is the output only
+  when it is an existing directory and everything before it is a file, so
+  an unquoted glob plus an output dir still works. Anything else is
+  ambiguous and is refused — use -O.
+
 ${BOLDBLUE}GENERAL OPTIONS${RESET}
   ${GREEN}-h${RESET}, ${GREEN}--help${RESET}             Show this help message
   ${GREEN}-v${RESET}, ${GREEN}--version${RESET}          Show version information
+  ${GREEN}-O${RESET}, ${GREEN}--output-dir${RESET} ${YELLOW}DIR${RESET}   Output directory; every positional argument is then a source
+  ${GREEN}--${RESET}                     End of options (for source paths beginning with '-')
   ${GREEN}-t${RESET}, ${GREEN}--type${RESET} ${YELLOW}TYPE${RESET}        Override auto-detection: ${CYAN}series${RESET} or ${CYAN}movie${RESET}
   ${GREEN}-n${RESET}, ${GREEN}--name${RESET} ${YELLOW}NAME${RESET}        Set content title (e.g., "Firefly" or "Dune")
   ${GREEN}-y${RESET}, ${GREEN}--year${RESET} ${YELLOW}YEAR${RESET}        Append year to title (e.g., 1984 for movies; 1959 for reboots)
@@ -375,9 +567,24 @@ ${BOLDBLUE}GENERAL OPTIONS${RESET}
 ${BOLDBLUE}VIDEO ENCODING${RESET}
   ${GREEN}-q${RESET}, ${GREEN}--quality${RESET} ${YELLOW}NUM${RESET}      CQP/CRF quality value (default: ${DEFAULT_QUALITY})
 			 Lower = better quality / higher = smaller files
-			 Recommended: 18-20 (8-bit), 20-22 (10-bit), 22-24 (12-bit)
+			 Archival / high / standard:
+			   8-bit 18-19 / 20-21 / 22-23   10-bit 20-21 / 22-23 / 24-25
+			   12-bit 22-23 / 24-25 / 26-27
+			 hevc_vaapi takes an integer QP; fractions are rounded
+  ${GREEN}--target-size${RESET} ${YELLOW}SIZE${RESET}    Make the whole output file fit SIZE (movie mode), e.g.
+			 ${CYAN}7.5G${RESET}, ${CYAN}700M${RESET} (binary, as ls -h shows) or ${CYAN}4GB${RESET} (decimal, as
+			 drives are labelled). Audio, subtitles and attachments
+			 are predicted from the source; video gets the rest,
+			 less a 1.5% margin. Exact with --codec libx265 (two
+			 passes); best effort on hevc_vaapi, with a warning
+  ${GREEN}--bitrate${RESET} ${YELLOW}RATE${RESET}        Target an average video bitrate instead of constant
+			 quality (e.g. ${CYAN}8M${RESET}, ${CYAN}6500k${RESET}); overrides -q. libx265 runs two
+			 passes; hevc_vaapi has no two-pass mode and uses
+			 single-pass VBR (peaks up to 2x). Constant quality is
+			 usually the better archive choice — use this when a
+			 title needs to land near a known-good rate
   ${GREEN}-c${RESET}, ${GREEN}--codec${RESET} ${YELLOW}CODEC${RESET}      Video codec (default: ${DEFAULT_VIDEO_CODEC})
-			 ${CYAN}auto${RESET}       Choose hevc_vaapi or libx265 based on content
+			 ${CYAN}auto${RESET}       hevc_vaapi unless the GPU can't encode the source
 			 ${CYAN}hevc_vaapi${RESET} Hardware encoding — fastest
 			 ${CYAN}libx265${RESET}    Software encoding — maximum quality/compatibility
   ${GREEN}--preset${RESET} ${YELLOW}PRESET${RESET}         libx265 software encoding preset (default: ${DEFAULT_PRESET})
@@ -402,7 +609,10 @@ ${BOLDBLUE}HARDWARE ACCELERATION${RESET}
 			 0 = fastest / largest files
 			 4 = balanced — ~5x faster than software, comparable file sizes
 			 7 = slowest / smallest files (still faster than software)
-			 Intel Arc/11th+ gen specific; safely ignored on AMD/older Intel
+			 Meaningful on Intel; ~1% gain on AMD with Mesa 25.2+, a
+			 no-op on older Mesa; driver-dependent elsewhere
+  VAAPI_LOW_POWER (config): auto picks the low-power entrypoint only
+			 when vainfo shows it is the only HEVC encoder (Intel Arc)
 
 ${BOLDBLUE}BIT DEPTH & COLOR SPACE${RESET}
   ${GREEN}--upgrade-8bit${RESET}         Upgrade 8-bit sources to 10-bit (default: enabled)
@@ -426,9 +636,11 @@ ${BOLDBLUE}VIDEO PROCESSING${RESET}
 			 Useful for mixed content: film transfers with interlaced title
 			 cards, or compilations assembled from multiple sources
   ${GREEN}--deinterlacer${RESET} ${YELLOW}FILTER${RESET}  Deinterlacing filter (default: ${DEFAULT_DEINTERLACER})
-			 ${CYAN}bwdif${RESET}  Bob weaver — best quality for most content
-			 ${CYAN}nnedi${RESET}  Neural network — best for noisy or difficult sources
-			 ${CYAN}yadif${RESET}  Yet another deinterlacer — fast and widely compatible
+			 ${CYAN}bwdif${RESET}  Motion-adaptive — best for grainy, noisy or heavily
+				  compressed sources and slow-moving material
+			 ${CYAN}nnedi${RESET}  Neural network spatial — best for clean, motion-heavy
+				  sources (pans, scrolls); sharpens noise into detail
+			 ${CYAN}yadif${RESET}  Older and faster — previews and fallback
 			 ${CYAN}auto${RESET}   Profile the source and pick (default). nnedi for clean
 				  high-motion material where the temporal path is unusable
 				  and spatial reconstruction is all that is left; bwdif
@@ -488,13 +700,16 @@ ${BOLDBLUE}OUTPUT${RESET}
 			 Default movie mode picks the longest file in a directory only
 
 ${BOLDBLUE}ENCODER NOTES${RESET}
-  Hybrid encoding uses hardware (hevc_vaapi) when safe for maximum speed, and
-  falls back to software (libx265) for content requiring higher accuracy.
+  Hybrid encoding stays on hardware (hevc_vaapi) wherever the GPU can encode
+  the source, and falls back to software (libx265) only when it can't. If a
+  hardware encode fails mid-file, that file is retried once in software.
 
-  ${CYAN}Auto-detection considers:${RESET}
-    Pixel format (yuv420p vs yuv422p/444p), color space metadata, source codec
-    (H.264/HEVC vs MPEG2/DV), field order (progressive vs interlaced), and
-    hardware 10-bit support.
+  ${CYAN}Software fallback triggers:${RESET}
+    A bit depth the GPU has no HEVC *encode* entrypoint for (checked with
+    vainfo against --device), no HEVC encode support at all, or dvvideo.
+    Chroma format, resolution, color metadata and interlacing do not
+    matter: the CPU filter chain converts to 4:2:0 and does all field
+    processing before frames are uploaded to the GPU.
 
   ${CYAN}Software encoding (libx265) provides:${RESET}
     Comprehensive color space handling, chroma subsampling correction, reduced
@@ -505,9 +720,9 @@ ${BOLDBLUE}ENCODER NOTES${RESET}
     HDR content (HDR10, HLG, BT.2020) is detected and preserved automatically.
     Dolby Vision enhancement layers are stripped; only the HDR10 base layer is
     preserved — keep original files if you have DV-capable playback hardware.
-    Legacy color spaces (BT.470BG, SMPTE170M) are converted to BT.709 (HD) or
-    BT.601 (SD ≤576p). Conversion only occurs when source metadata is known;
-    falls back to software for unknown or missing color metadata.
+    Legacy color spaces are converted to BT.709 (HD) or BT.601 (SD ≤576p),
+    at the output bit depth. Untagged sources are not converted; the output
+    is tagged BT.601 (SD) or BT.709 (HD) by convention.
 
   ${CYAN}B-frames:${RESET}
     Improve compression by referencing both past and future frames. AMD hevc_vaapi
@@ -520,10 +735,12 @@ ${BOLDBLUE}AUDIO ENCODING${RESET}
   Blu-ray PCM (pcm_bluray) is converted to FLAC, as PCM is unsupported in MKV.
   Secondary tracks already in an efficient lossy format (Opus, AAC, MP3, Vorbis)
   are copied untouched to avoid generational quality loss. All other secondary
-  tracks are encoded to HE-AAC at channel-appropriate bitrates:
+  tracks are encoded to AAC at channel-appropriate bitrates. With the default
+  AUDIO_PROFILE="auto", HE-AAC is used where it is efficient (low bitrate per
+  channel) and AAC-LC where LC is the transparent choice:
 
-    Mono:     96 kbps    Stereo:  128 kbps
-    5.1:     192 kbps    7.1+:    256 kbps
+    Mono:     96 kbps LC     Stereo:  128 kbps LC
+    5.1:     192 kbps HE     7.1+:    256 kbps HE
 
   Set AUDIO_PASSTHROUGH_CODECS in the config to change which formats are copied
   (e.g., add ac3/eac3/dts to keep them bit-for-bit instead of downsizing them).
@@ -557,13 +774,23 @@ ${BOLDBLUE}INPUT FORMATS${RESET}
   ${CYAN}Other:${RESET}        MOV (QuickTime), WebM, FLV, WMV, ASF, VOB (DVD), OGV
 
   Output is always MKV for maximum compatibility and metadata support.
+  Attachments (e.g. fonts for ASS subtitles) are carried over. Subtitle
+  codecs MKV can't hold are converted to SRT where ffmpeg can decode them
+  (mov_text, WebVTT, raw text) and dropped otherwise (closed captions,
+  teletext, TTML, BD TextST), with a note naming the codec.
 
 ${BOLDBLUE}CONTENT DETECTION${RESET}
-  Series is detected from S#D# directories, _S#_D# naming, or "Season #" paths.
+  Series is detected from S#D# directories, _S#_D# naming, "Season #" or
+  "Disc #" subdirectories, "Season #" paths, or more than one video file.
   Movie mode is used for single files or directories without series markers.
+  A Blu-ray BDMV folder is treated as a movie when one title clearly
+  dominates (at least an hour and twice the next longest); its longest
+  title is used. Seamless-branching films split across several m2ts files
+  need a MakeMKV rip instead.
 
   ${CYAN}Series naming patterns:${RESET}
     /path/to/Show/S1D1/    /path/to/Show_S1_D1/    /path/to/Show/Season 1/
+    /path/to/Show/Season 1/Disc 1/
 
   ${CYAN}Season & episode detection:${RESET}
     Season and episode are read from the most specific source available: the
@@ -659,8 +886,11 @@ ${BOLDBLUE}EXAMPLES${RESET}
   ${CYAN}# Mixed progressive/interlaced content (film with interlaced title cards)${RESET}
   transcode-monster.sh --adaptive-deinterlace "/path/to/rips/ctd.mkv"
 
-  ${CYAN}# Noisy broadcast source — neural network deinterlacer${RESET}
+  ${CYAN}# Clean animation with pans and scrolls — neural network deinterlacer${RESET}
   transcode-monster.sh --deinterlacer nnedi "/path/to/The Maxx/"
+
+  ${CYAN}# Explicit output directory; every positional is then a source${RESET}
+  transcode-monster.sh -O "/path/to/tv/Firefly" /path/to/rips/Firefly/S1D*
 
   ${CYAN}# Anime: original audio with subtitles in the default language${RESET}
   transcode-monster.sh --original-lang jpn "/path/to/anime/Cowboy Bebop/"
@@ -679,6 +909,183 @@ EOF
 
 show_version() {
 	echo "Transcode Monster v${SCRIPT_VERSION}"
+}
+
+# ─────────────────────────────────────────────────────────────────────────
+# Probe cache. One ffprobe per file (format + top-level streams + chapters)
+# replaces the dozens of single-field ffprobe calls an episode used to make,
+# each of which reopened the file — and on TS/VOB re-read the probe window.
+#
+# -show_streams lists top-level streams only, never the per-program copies, so
+# indexing by stream type here is exact on MPEG-TS (see count_streams' history).
+#
+# Load in the PARENT shell before any $()-wrapped helper needs the file: those
+# helpers inherit the cache but can't add to it. A helper that finds nothing
+# cached falls back to a direct ffprobe, so a missed load costs speed, not
+# correctness.
+# ─────────────────────────────────────────────────────────────────────────
+probe_cache_load() {
+	local f="$1"
+	[[ -n "${PROBE_CACHE[$f]+x}" ]] && return 0
+	PROBE_CACHE[$f]=$(ffprobe -v quiet -show_format -show_streams -show_chapters "$f" 2>/dev/null || true)
+}
+
+probe_raw() {
+	local f="$1"
+	if [[ -n "${PROBE_CACHE[$f]+x}" ]]; then
+		printf '%s\n' "${PROBE_CACHE[$f]}"
+	else
+		ffprobe -v quiet -show_format -show_streams -show_chapters "$f" 2>/dev/null || true
+	fi
+}
+
+# One field of one stream (or of the format section).
+#   $2 spec : "format", or TYPE:INDEX with TYPE one of v a s t d. Video indexing
+#             skips attached pictures (cover art), matching ffmpeg's 0:V:N.
+#   $3 key  : e.g. codec_name, TAG:language, DISPOSITION:forced. A trailing '*'
+#             matches a key prefix case-insensitively (TAG:NUMBER_OF_FRAMES*
+#             finds the language-suffixed MakeMKV statistics tag).
+#             side_data_type returns every side-data type joined with ';'.
+# Echoes the value, or nothing. ffprobe's "N/A" is returned as nothing.
+probe_value() {
+	local file="$1" spec="$2" key="$3"
+	probe_raw "$file" | awk -v spec="$spec" -v key="$key" '
+	function typeletter(t) {
+		if (t == "video") return "v"; if (t == "audio") return "a"
+		if (t == "subtitle") return "s"; if (t == "attachment") return "t"
+		if (t == "data") return "d"; return "?"
+	}
+	function lookup(   k, want) {
+		if (key ~ /\*$/) {
+			want = tolower(substr(key, 1, length(key) - 1))
+			for (k in kv) if (index(tolower(k), want) == 1) return kv[k]
+			return ""
+		}
+		return (key in kv) ? kv[key] : ""
+	}
+	function emit(v) { if (v == "N/A") v = ""; print v; found = 1; exit }
+	BEGIN {
+		if (spec == "format") { want_type = "format" }
+		else { split(spec, p, ":"); want_type = p[1]; want_idx = p[2] + 0 }
+		seen["v"] = seen["a"] = seen["s"] = seen["t"] = seen["d"] = 0
+	}
+	/^\[(STREAM|FORMAT)\]$/ { split("", kv); inblk = 1; next }
+	/^\[SIDE_DATA\]$/ || /^\[\/SIDE_DATA\]$/ { next }
+	/^\[\/STREAM\]$/ {
+		inblk = 0
+		t = typeletter(kv["codec_type"])
+		if (t == "v" && kv["DISPOSITION:attached_pic"] == "1") next
+		if (t == want_type) { if (seen[t] == want_idx) emit(lookup()); seen[t]++ }
+		next
+	}
+	/^\[\/FORMAT\]$/ { inblk = 0; if (want_type == "format") emit(lookup()); next }
+	inblk {
+		eq = index($0, "="); if (eq == 0) next
+		k = substr($0, 1, eq - 1); v = substr($0, eq + 1)
+		if (k == "side_data_type") { kv[k] = (k in kv) ? kv[k] ";" v : v; next }
+		if (!(k in kv)) kv[k] = v
+	}'
+}
+
+# Count the streams of a type (v excludes attached pictures).
+probe_count() {
+	local file="$1" type="$2"
+	probe_raw "$file" | awk -v want="$type" '
+	/^\[STREAM\]$/ { t = ""; pic = 0; next }
+	/^codec_type=/ { t = substr($0, 12) }
+	/^DISPOSITION:attached_pic=1$/ { pic = 1 }
+	/^\[\/STREAM\]$/ {
+		l = (t == "video") ? "v" : (t == "audio") ? "a" : (t == "subtitle") ? "s" : (t == "attachment") ? "t" : (t == "data") ? "d" : "?"
+		if (l == "v" && pic) next
+		if (l == want) n++
+	}
+	END { print n + 0 }'
+}
+
+# One line per stream of a type, holding that stream's value for key (empty
+# line when absent), so line N is stream TYPE:N.
+probe_list() {
+	local file="$1" type="$2" key="$3" n i
+	n=$(probe_count "$file" "$type")
+	for ((i = 0; i < n; i++)); do
+		probe_value "$file" "${type}:${i}" "$key"
+	done
+}
+
+# Format duration in seconds ("" when unknown).
+get_duration() {
+	probe_value "$1" format duration
+}
+
+# Chapter start times, one per line.
+get_chapter_times() {
+	probe_raw "$1" | awk '/^\[CHAPTER\]$/ { c = 1; next } /^\[\/CHAPTER\]$/ { c = 0; next } c && /^start_time=/ { print substr($0, 12) }'
+}
+
+get_chapter_count() {
+	probe_raw "$1" | grep -c '^\[CHAPTER\]$' || true
+}
+
+# ─────────────────────────────────────────────────────────────────────────
+# idet output parsing. Several detectors can share one decode when their idet
+# instances are told apart by ffmpeg's per-instance log prefix
+# ("[Parsed_idet_2 @ 0x...]"), which is the filter's position in the parsed
+# graph and therefore deterministic. ffmpeg prints each summary twice — once
+# from a throwaway graph during setup, with zeros — so take the last line.
+# ─────────────────────────────────────────────────────────────────────────
+# Echoes "TFF BFF PROG UNDET" for an instance, or nothing.
+idet_counts() {
+	local out="$1" inst="$2" line
+	line=$(grep -F "[${inst} @" <<<"$out" | grep "Multi frame detection:" | tail -1 || true)
+	[[ -n "$line" ]] || return 0
+	local t b p u
+	t=$(grep -oP 'TFF:\s*\K[0-9]+' <<<"$line" || true)
+	b=$(grep -oP 'BFF:\s*\K[0-9]+' <<<"$line" || true)
+	p=$(grep -oP 'Progressive:\s*\K[0-9]+' <<<"$line" || true)
+	u=$(grep -oP 'Undetermined:\s*\K[0-9]+' <<<"$line" || true)
+	[[ "$t" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ && "$p" =~ ^[0-9]+$ ]] || return 0
+	echo "$t $b $p ${u:-0}"
+}
+
+# Echoes "TOP BOTTOM" repeated-field counts for an instance, or nothing.
+idet_repeats() {
+	local out="$1" inst="$2" line top bot
+	line=$(grep -F "[${inst} @" <<<"$out" | grep "Repeated Fields:" | tail -1 || true)
+	[[ -n "$line" ]] || return 0
+	top=$(grep -oP 'Top:\s*\K[0-9]+' <<<"$line" || true)
+	bot=$(grep -oP 'Bottom:\s*\K[0-9]+' <<<"$line" || true)
+	[[ "$top" =~ ^[0-9]+$ && "$bot" =~ ^[0-9]+$ ]] || return 0
+	echo "$top $bot"
+}
+
+# ─────────────────────────────────────────────────────────────────────────
+# VAAPI capability. vainfo is queried once per run, against the configured
+# device: plain `vainfo` reports the default device, which on a two-GPU host
+# may not be the one the encode will use.
+# ─────────────────────────────────────────────────────────────────────────
+load_vainfo() {
+	[[ "$VAINFO_LOADED" == "true" ]] && return 0
+	VAINFO_LOADED="true"
+	if command -v vainfo >/dev/null 2>&1; then
+		VAINFO_OUTPUT=$(vainfo --display drm --device "$VAAPI_DEVICE" 2>/dev/null || true)
+	fi
+}
+
+# Which HEVC encode entrypoint the GPU offers for a profile (Main, Main10,
+# Main12). Echoes "full", "lp" (low-power only, e.g. Intel Arc), or "none".
+# Matches the *encode* entrypoint specifically: a decode-only profile
+# (VAEntrypointVLD — Polaris and Main10, for instance) must not count.
+vaapi_encode_entrypoint() {
+	local profile="$1"
+	local re_full="VAProfileHEVC${profile}[[:space:]]*:[[:space:]]*VAEntrypointEncSlice([^L]|$)"
+	local re_lp="VAProfileHEVC${profile}[[:space:]]*:[[:space:]]*VAEntrypointEncSliceLP"
+	if [[ "$VAINFO_OUTPUT" =~ $re_full ]]; then
+		echo "full"
+	elif [[ "$VAINFO_OUTPUT" =~ $re_lp ]]; then
+		echo "lp"
+	else
+		echo "none"
+	fi
 }
 
 # Parse episode number from filename
@@ -780,8 +1187,16 @@ resolve_unknown_episodes() {
 			fi
 		fi
 	done
-	IFS=$'\n' regular_srcs=($(printf '%s\n' "${regular_srcs[@]+${regular_srcs[@]}}" | sort)); unset IFS
-	IFS=$'\n' ova_srcs=($(printf '%s\n' "${ova_srcs[@]+${ova_srcs[@]}}" | sort)); unset IFS
+	# Version sort, so digit runs compare numerically: plain sort puts S1D10
+	# before S1D2, and the disc-10 titles would take disc 2's episode numbers.
+	# readarray rather than an unquoted $(...), which would also glob-expand
+	# any '*', '?' or '[' in a filename.
+	if [[ ${#regular_srcs[@]} -gt 0 ]]; then
+		readarray -t regular_srcs < <(printf '%s\n' "${regular_srcs[@]}" | sort -V)
+	fi
+	if [[ ${#ova_srcs[@]} -gt 0 ]]; then
+		readarray -t ova_srcs < <(printf '%s\n' "${ova_srcs[@]}" | sort -V)
+	fi
 	local -a unknown_srcs=("${regular_srcs[@]+${regular_srcs[@]}}" "${ova_srcs[@]+${ova_srcs[@]}}")
 
 	# Build a set of episode numbers already claimed by parsed entries
@@ -816,9 +1231,9 @@ resolve_unknown_episodes() {
 }
 
 # ─────────────────────────────────────────────────────────────────────────
-# Source metadata priors — cheap ffprobe reads that steer the heavier
-# frame-analysis passes below. Reading the nominal rate and field order up
-# front lets us skip work (already-progressive film) or route it correctly
+# Source metadata priors — cheap reads (from the probe cache) that steer the
+# heavier frame-analysis passes below. Reading the nominal rate and field order
+# up front lets us skip work (already-progressive film) or route it correctly
 # (NTSC video vs PAL film) instead of inferring everything from idet alone.
 # ─────────────────────────────────────────────────────────────────────────
 
@@ -844,7 +1259,8 @@ format_duration() {
 get_frame_rate() {
 	local input="$1"
 	local rate
-	rate=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$input" 2>/dev/null | head -1 | tr -d '[:space:],')
+	rate=$(probe_value "$input" v:0 r_frame_rate)
+	rate="${rate//[[:space:],]/}"
 
 	if [[ "$rate" =~ ^([0-9]+)/([0-9]+)$ ]]; then
 		local num="${BASH_REMATCH[1]}" den="${BASH_REMATCH[2]}"
@@ -884,7 +1300,7 @@ classify_frame_rate() {
 get_field_order() {
 	local input="$1"
 	local fo
-	fo=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=field_order -of csv=p=0 "$input" 2>/dev/null | head -1 | tr -d '[:space:],')
+	fo=$(probe_value "$input" v:0 field_order)
 	case "$fo" in
 		tt|tb) echo "tff" ;;   # top field first / top coded first
 		bb|bt) echo "bff" ;;   # bottom field first / bottom coded first
@@ -892,24 +1308,146 @@ get_field_order() {
 	esac
 }
 
-# Residual combing left after a frame-rate deinterlace at a given parity.
-# Deinterlacing at the correct parity removes nearly all of it; the wrong
-# parity leaves the comb pattern largely intact. Echoes a percentage, or ""
-# when the sample yields nothing usable.
-measure_residual_comb() {
-	local input="$1" seek="$2" parity="$3" deint="${4:-all}"
-	local out t b pr tot
-	out=$(ffmpeg -nostdin -ss "$seek" -i "$input" \
-		-vf "bwdif=mode=0:parity=${parity}:deint=${deint},idet" \
-		-frames:v 200 -an -sn -f null - 2>&1 |
-		grep "Multi frame detection:" | tail -1)
-			t=$(grep -oP 'TFF:\s*\K[0-9]+' <<<"$out" || echo ""); b=$(grep -oP 'BFF:\s*\K[0-9]+' <<<"$out" || echo "")
-			pr=$(grep -oP 'Progressive:\s*\K[0-9]+' <<<"$out" || echo "")
-			[[ "$t" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ && "$pr" =~ ^[0-9]+$ ]] || { echo ""; return; }
-			tot=$((t + b + pr))
-			[[ $tot -eq 0 ]] && { echo ""; return; }
-			echo $(( (t + b) * 100 / tot ))
-		}
+# Seek times for a multi-point sample, one per line, from fractions of the
+# duration. Prints nothing when the duration is unknown.
+seek_points() {
+	local input="$1"; shift
+	local duration pct seek
+	duration=$(get_duration "$input")
+	duration=${duration//,/}
+	[[ "$duration" =~ ^[0-9]+\.?[0-9]*$ ]] || return 0
+	for pct in "$@"; do
+		seek=$(echo "scale=2; $duration * $pct" | bc 2>/dev/null || true)
+		[[ "$seek" == .* ]] && seek="0$seek"   # bc drops the leading zero
+		[[ "$seek" =~ ^[0-9]+\.?[0-9]*$ ]] && echo "$seek"
+	done
+	return 0
+}
+
+# ─────────────────────────────────────────────────────────────────────────
+# Shared idet survey. Telecine detection, interlacing detection and the
+# deinterlacer's motion profile all used to make their own decode passes over
+# the same 20/40/60/80% points (and the motion profile two more at 45%). One
+# decode per point now feeds all of them: a stock idet and a high-sensitivity
+# idet run in series on the same frames — idet only flags frames, it never
+# alters them — and are told apart by their log prefixes.
+#
+# Echoes "TFF BFF PROG UNDET REPEATED SENS_COMBED SENS_TOTAL SAMPLES", where
+# the first five are stock-idet totals and SENS_* are the sensitive pass's
+# combed and total (TFF+BFF+PROG) counts.
+# ─────────────────────────────────────────────────────────────────────────
+idet_survey() {
+	local input="$1"
+	local tt=0 tb=0 tp=0 tu=0 rep=0 sc=0 stot=0 n=0
+	local seek out c r s a b p u rt rb
+	while read -r seek; do
+		out=$(ffmpeg -nostdin -hide_banner -ss "$seek" -i "$input" -map 0:V:0 \
+			-vf "idet,idet=intl_thres=${FAINT_COMB_PROBE_THRES}" \
+			-frames:v 500 -an -sn -dn -f null - 2>&1 || true)
+		c=$(idet_counts "$out" Parsed_idet_0)
+		[[ -n "$c" ]] || continue
+		read -r a b p u <<<"$c"
+		tt=$((tt + a)); tb=$((tb + b)); tp=$((tp + p)); tu=$((tu + u))
+		r=$(idet_repeats "$out" Parsed_idet_0)
+		if [[ -n "$r" ]]; then
+			read -r rt rb <<<"$r"
+			rep=$((rep + rt + rb))
+		fi
+		s=$(idet_counts "$out" Parsed_idet_1)
+		if [[ -n "$s" ]]; then
+			read -r a b p u <<<"$s"
+			sc=$((sc + a + b)); stot=$((stot + a + b + p))
+		fi
+		n=$((n + 1))
+	done < <(seek_points "$input" 0.20 0.40 0.60 0.80)
+	echo "$tt $tb $tp $tu $rep $sc $stot $n"
+}
+
+# Residual combing after a trial inverse telecine at BOTH field orders, from
+# one decode per point (split into two fieldmatch branches). Echoes
+# "TFF_RESIDUAL_PCT BFF_RESIDUAL_PCT", or nothing if no point was usable.
+#   $2 frames per point; remaining args: seek fractions.
+fieldmatch_trial() {
+	local input="$1" frames="$2"; shift 2
+	local seek out a b ct=0 tt=0 cb=0 tb=0 n=0
+	local t1 b1 p1 t2 b2 p2
+	while read -r seek; do
+		# Mirror the production matcher (same mode) so the measurement reflects
+		# what the real chain would actually achieve, then idet the result.
+		out=$(ffmpeg -nostdin -hide_banner -ss "$seek" -i "$input" -filter_complex \
+			"[0:V:0]split=2[mt][mb];[mt]fieldmatch=order=tff:mode=${FIELDMATCH_MODE}:combmatch=full,idet[ot];[mb]fieldmatch=order=bff:mode=${FIELDMATCH_MODE}:combmatch=full,idet[ob]" \
+			-map "[ot]" -frames:v "$frames" -f null - \
+			-map "[ob]" -frames:v "$frames" -f null - 2>&1 || true)
+		a=$(idet_counts "$out" Parsed_idet_2)
+		b=$(idet_counts "$out" Parsed_idet_4)
+		[[ -n "$a" && -n "$b" ]] || continue
+		read -r t1 b1 p1 _ <<<"$a"
+		read -r t2 b2 p2 _ <<<"$b"
+		ct=$((ct + t1 + b1)); tt=$((tt + t1 + b1 + p1))
+		cb=$((cb + t2 + b2)); tb=$((tb + t2 + b2 + p2))
+		n=$((n + 1))
+	done < <(seek_points "$input" "$@")
+	[[ $n -gt 0 && $tt -gt 0 && $tb -gt 0 ]] || return 0
+	echo "$((ct * 100 / tt)) $((cb * 100 / tb))"
+}
+
+# Pick the fieldmatch order from a trial's two residuals. Within 2 points the
+# orders are equivalent and the container tag (or tff) stands. Echoes
+# "ORDER RESIDUAL" and reports an override of the container tag on stderr.
+choose_fieldmatch_order() {
+	local r_tff="$1" r_bff="$2" tag="$3" tag_known="$4"
+	local order residual
+	if [[ $((r_tff - r_bff)) -gt 2 ]]; then
+		order="bff"; residual="$r_bff"
+	elif [[ $((r_bff - r_tff)) -gt 2 ]]; then
+		order="tff"; residual="$r_tff"
+	else
+		order="$tag"
+		[[ "$tag" == "bff" ]] && residual="$r_bff" || residual="$r_tff"
+	fi
+	if [[ "$order" != "$tag" ]]; then
+		local what="container tag '${tag}'"
+		[[ "$tag_known" != "true" ]] && what="default '${tag}' (container untagged)"
+		echo -e "        Field matching order: ${order} (residual tff ${r_tff}% / bff ${r_bff}%) — overrides ${what}" >&2
+	fi
+	echo "$order $residual"
+}
+
+# Quick order check for paths that have already decided "telecine" (strong
+# cadence, or forced by the user) and only need the matching order. Echoes it.
+pick_fieldmatch_order() {
+	local input="$1" tag="$2" tag_known="$3"
+	local trial r_tff r_bff order _res
+	trial=$(fieldmatch_trial "$input" 300 0.40 0.60)
+	if [[ -z "$trial" ]]; then
+		echo "$tag"
+		return
+	fi
+	read -r r_tff r_bff <<<"$trial"
+	read -r order _res <<<"$(choose_fieldmatch_order "$r_tff" "$r_bff" "$tag" "$tag_known")"
+	echo "$order"
+}
+
+# Residual combing left after a frame-rate deinterlace at each parity, from one
+# decode (split). Deinterlacing at the correct parity removes nearly all of it;
+# the wrong parity leaves the comb pattern largely intact. Echoes
+# "TFF_RESIDUAL BFF_RESIDUAL" percentages, or nothing.
+measure_parity_residuals() {
+	local input="$1" seek="$2"
+	local out a b t1 b1 p1 t2 b2 p2 tot1 tot2
+	out=$(ffmpeg -nostdin -hide_banner -ss "$seek" -i "$input" -filter_complex \
+		"[0:V:0]split=2[pt][pb];[pt]bwdif=mode=0:parity=0:deint=all,idet[ot];[pb]bwdif=mode=0:parity=1:deint=all,idet[ob]" \
+		-map "[ot]" -frames:v 200 -f null - \
+		-map "[ob]" -frames:v 200 -f null - 2>&1 || true)
+	a=$(idet_counts "$out" Parsed_idet_2)
+	b=$(idet_counts "$out" Parsed_idet_4)
+	[[ -n "$a" && -n "$b" ]] || return 0
+	read -r t1 b1 p1 _ <<<"$a"
+	read -r t2 b2 p2 _ <<<"$b"
+	tot1=$((t1 + b1 + p1)); tot2=$((t2 + b2 + p2))
+	[[ $tot1 -gt 0 && $tot2 -gt 0 ]] || return 0
+	echo "$(( (t1 + b1) * 100 / tot1 )) $(( (t2 + b2) * 100 / tot2 ))"
+}
 
 # Resolve field parity by measurement instead of by metadata or idet's vote.
 # Both lie: the container tag is a single value that cannot describe a source
@@ -926,29 +1464,17 @@ probe_field_parity() {
 	local meta_order
 	meta_order=$(get_field_order "$input"); meta_order="${meta_order:-tff}"
 
-	local duration
-	duration=$(ffprobe -v quiet -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null)
-	duration=${duration//,/}
-	if ! [[ "$duration" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-		echo "${meta_order} low"
-		return
-	fi
-
 	# Deliberately offset from the 20/40/60/80 grid the other detectors use.
 	# A source whose parity alternates in blocks can alias against a regular
 	# grid and read as perfectly consistent.
-	local points=("0.15" "0.35" "0.50" "0.65" "0.85")
-	local tff_wins=0 bff_wins=0 decisive=0
+	local tff_wins=0 bff_wins=0 decisive=0 samples=0
+	local seek res r_tff r_bff
 
-	for pct in "${points[@]}"; do
-		local seek
-		seek=$(echo "scale=2; $duration * $pct" | bc 2>/dev/null || echo "0")
-		[[ "$seek" =~ ^[0-9]+\.?[0-9]*$ ]] || continue
-
-		local r_tff r_bff
-		r_tff=$(measure_residual_comb "$input" "$seek" 0)
-		r_bff=$(measure_residual_comb "$input" "$seek" 1)
-		[[ "$r_tff" =~ ^[0-9]+$ && "$r_bff" =~ ^[0-9]+$ ]] || continue
+	while read -r seek; do
+		samples=$((samples + 1))
+		res=$(measure_parity_residuals "$input" "$seek")
+		[[ -n "$res" ]] || continue
+		read -r r_tff r_bff <<<"$res"
 
 		# Require real separation before calling a winner. Within the margin the
 		# two reconstructions are equivalent and the sample is uninformative —
@@ -958,7 +1484,12 @@ probe_field_parity() {
 		elif [[ $((r_bff + 5)) -lt $r_tff ]]; then
 			bff_wins=$((bff_wins + 1)); decisive=$((decisive + 1))
 		fi
-	done
+	done < <(seek_points "$input" 0.15 0.35 0.50 0.65 0.85)
+
+	if [[ $samples -eq 0 ]]; then
+		echo "${meta_order} low"
+		return
+	fi
 
 	# Fewer than four decisive samples is not enough to distinguish a genuinely
 	# mixed-parity source from a mostly-progressive one where neither order
@@ -1024,98 +1555,68 @@ resolve_deint_rate() {
 	fi
 }
 
-# Detect if content is telecined (3:2 pulldown)
+# Detect if content is telecined (3:2 pulldown).
+#   $2 survey from idet_survey (unused when DETECT_PULLDOWN=always)
+# Echoes "CLASS ORDER": CLASS is telecine, film-interlaced or none; ORDER is
+# the fieldmatch order to use (tff/bff), or "-" when CLASS is none.
+#
+# The order is measured, not read from the container: matching at the wrong
+# order fails to pair fields, the trial's residual combing stays high, and a
+# telecined DVD with a mislabelled tag would be misread as true video and
+# bobbed. Each trial runs both orders and keeps whichever reconstructs better.
 detect_telecine() {
-	local input="$1"
+	local input="$1" survey="$2"
 
-	# Rate prior: 3:2 pulldown only exists in the NTSC family. Content already
-	# at film rate (23.976/24) is progressive film — nothing to inverse. PAL
-	# (25/50) uses 2:2, which has no repeated-field signature and is handled by
-	# the deinterlace path, not here. Skip the expensive scan when the rate
-	# rules telecine out — unless the user forced IVTC (--force-ivtc), in which
-	# case we still run the scan to catch sources whose rate tag lies. The
-	# repeated-field cadence test below remains the real gate either way, so a
-	# genuinely progressive forced source still returns "none".
+	local tag_order tag_known="true"
+	tag_order=$(get_field_order "$input")
+	if [[ -z "$tag_order" ]]; then
+		tag_order="tff"; tag_known="false"
+	fi
+
 	# Unconditional override. Some masters defeat every statistical test we
 	# have: anime telecined and then re-edited on video has its 3:2 cadence
 	# shredded at each cut, which starves the repeat counter and leaves enough
 	# orphan fields behind that the trial fieldmatch never fully collapses.
 	# When the user has eyeballed the source and knows it is film, take their
-	# word for it and skip the eight-pass scan entirely.
+	# word for it and skip classification — but still measure the order.
 	if [[ "$DETECT_PULLDOWN" == "always" ]]; then
-		echo -e "    ${BOLD}Telecine:${RESET}    forced by user (detection skipped)" >&2
-		echo "telecine"
+		local forced_order
+		forced_order=$(pick_fieldmatch_order "$input" "$tag_order" "$tag_known")
+		echo -e "    ${BOLD}Telecine:${RESET}    forced by user (detection skipped, order=${forced_order})" >&2
+		echo "telecine $forced_order"
 		return
 	fi
 
+	# Rate prior: 3:2 pulldown only exists in the NTSC family. Content already
+	# at film rate (23.976/24) is progressive film — nothing to inverse. PAL
+	# (25/50) uses 2:2, which has no repeated-field signature and is handled by
+	# the deinterlace path, not here. --scan-ivtc (DETECT_PULLDOWN=true) scans
+	# anyway; the cadence test below remains the real gate either way.
 	local family
 	family=$(classify_frame_rate "$(get_frame_rate "$input")")
 	if [[ "$DETECT_PULLDOWN" != "true" && "$family" != "ntsc" ]]; then
 		echo -e "    ${BOLD}Telecine:${RESET}    skipped (frame-rate family '$family', not an NTSC candidate)" >&2
-		echo "none"
+		echo "none -"
 		return
 	fi
 
-	local duration
-	duration=$(ffprobe -v quiet -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null)
-	duration=${duration//,/}
-	if ! [[ "$duration" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-		echo "none"
+	local tt tb tp tu rep _sc _st n
+	read -r tt tb tp tu rep _sc _st n <<<"$survey"
+	local total=$(( ${tt:-0} + ${tb:-0} + ${tp:-0} ))
+	if [[ "${n:-0}" -eq 0 || $total -eq 0 ]]; then
+		echo "none -"
 		return
 	fi
 
-	# Sample the body of the file, not the head — opening logos and title
-	# cards are frequently progressive overlays or a different cadence than
-	# the feature, and scanning from frame 0 (the old behavior) gave the
-	# detector its least representative window.
-	local sample_points=("0.20" "0.40" "0.60" "0.80")
-	local total_rep=0 total_tff=0 total_bff=0 total_prog=0 samples_taken=0
-
-	for pct in "${sample_points[@]}"; do
-		local seek_time
-		seek_time=$(echo "scale=2; $duration * $pct" | bc 2>/dev/null || echo "0")
-		[[ "$seek_time" =~ ^[0-9]+\.?[0-9]*$ ]] || continue
-
-		# 500 frames/point ≈ 100 full 3:2 cadences — plenty to see the pattern
-		local idet_output
-		idet_output=$(ffmpeg -ss "$seek_time" -i "$input" -vf idet -frames:v 500 -an -f null - 2>&1)
-
-		local rep_top rep_bot tff bff prog
-		rep_top=$(echo "$idet_output" | grep "Repeated Fields:" | tail -1 | grep -oP 'Top:\s*\K[0-9]+' || echo "0")
-		rep_bot=$(echo "$idet_output" | grep "Repeated Fields:" | tail -1 | grep -oP 'Bottom:\s*\K[0-9]+' || echo "0")
-		tff=$(echo "$idet_output" | grep "Multi frame detection:" | tail -1 | grep -oP 'TFF:\s*\K[0-9]+' || echo "0")
-		bff=$(echo "$idet_output" | grep "Multi frame detection:" | tail -1 | grep -oP 'BFF:\s*\K[0-9]+' || echo "0")
-		prog=$(echo "$idet_output" | grep "Multi frame detection:" | tail -1 | grep -oP 'Progressive:\s*\K[0-9]+' || echo "0")
-
-		rep_top=$(echo "$rep_top" | tr -d '[:space:]'); rep_bot=$(echo "$rep_bot" | tr -d '[:space:]')
-		tff=$(echo "$tff" | tr -d '[:space:]'); bff=$(echo "$bff" | tr -d '[:space:]'); prog=$(echo "$prog" | tr -d '[:space:]')
-
-		[[ "$tff" =~ ^[0-9]+$ ]] && [[ "$bff" =~ ^[0-9]+$ ]] && [[ "$prog" =~ ^[0-9]+$ ]] || continue
-		[[ "$rep_top" =~ ^[0-9]+$ ]] || rep_top=0
-		[[ "$rep_bot" =~ ^[0-9]+$ ]] || rep_bot=0
-
-		total_rep=$((total_rep + rep_top + rep_bot))
-		total_tff=$((total_tff + tff))
-		total_bff=$((total_bff + bff))
-		total_prog=$((total_prog + prog))
-		samples_taken=$((samples_taken + 1))
-	done
-
-	local total=$((total_tff + total_bff + total_prog))
-	if [[ $samples_taken -eq 0 || $total -eq 0 ]]; then
-		echo "none"
-		return
-	fi
-
-	local repeated_pct=$((total_rep * 100 / total))
-	local combed_pct=$(( (total_tff + total_bff) * 100 / total ))
+	local repeated_pct=$((rep * 100 / total))
+	local combed_pct=$(( (tt + tb) * 100 / total ))
 
 	# ── Decision ────────────────────────────────────────────────────────────
 	# Three tiers, because no single idet statistic separates all cases:
 	#
 	#   1. Strong repeat cadence (≥12%) → telecine outright. Clean live-action
 	#      3:2 repeats ~20% of frames; nothing else produces a sustained repeat
-	#      signature, so this is a safe fast-accept that skips the costly trial.
+	#      signature, so this is a safe fast-accept. Only the order is checked.
 	#
 	#   2. Weak repeats but real combing (combed ≥20%) → AMBIGUOUS. This is the
 	#      band that fooled the old detector: animation held on 2s/3s already has
@@ -1128,255 +1629,111 @@ detect_telecine() {
 	#      We verify rather than guess.
 	#
 	#   3. Otherwise → not telecine.
-	local fm_order
-	fm_order=$(get_field_order "$input"); fm_order="${fm_order:-tff}"
-
 	if [[ $repeated_pct -ge 12 ]]; then
-		echo -e "    ${BOLD}Telecine:${RESET}    detected (order=${fm_order}) — repeated ${repeated_pct}%, combed ${combed_pct}%" >&2
-		echo "telecine"
+		local fast_order
+		fast_order=$(pick_fieldmatch_order "$input" "$tag_order" "$tag_known")
+		echo -e "    ${BOLD}Telecine:${RESET}    detected (order=${fast_order}) — repeated ${repeated_pct}%, combed ${combed_pct}%" >&2
+		echo "telecine $fast_order"
 		return
 	fi
 
 	if [[ $combed_pct -ge 20 ]]; then
-		echo -e "    ${BOLD}Telecine:${RESET}    ambiguous (repeated ${repeated_pct}%, combed ${combed_pct}%) — verifying with trial fieldmatch (order=${fm_order})..." >&2
+		echo -e "    ${BOLD}Telecine:${RESET}    ambiguous (repeated ${repeated_pct}%, combed ${combed_pct}%) — verifying with trial fieldmatch at both orders..." >&2
 
-		local v_combed=0 v_total=0 v_samples=0
-		for pct in "${sample_points[@]}"; do
-			local seek_time
-			seek_time=$(echo "scale=2; $duration * $pct" | bc 2>/dev/null || echo "0")
-			[[ "$seek_time" =~ ^[0-9]+\.?[0-9]*$ ]] || continue
-
-			# Mirror the production IVTC matcher so the measurement reflects
-			# what the real chain would actually achieve, then idet the result.
-			local v_out
-			v_out=$(ffmpeg -ss "$seek_time" -i "$input" \
-				-vf "fieldmatch=order=${fm_order}:mode=pc_n:combmatch=full,idet" \
-				-frames:v 400 -an -f null - 2>&1)
-
-			local v_tff v_bff v_prog
-			v_tff=$(echo "$v_out" | grep "Multi frame detection:" | tail -1 | grep -oP 'TFF:\s*\K[0-9]+' || echo "0")
-			v_bff=$(echo "$v_out" | grep "Multi frame detection:" | tail -1 | grep -oP 'BFF:\s*\K[0-9]+' || echo "0")
-			v_prog=$(echo "$v_out" | grep "Multi frame detection:" | tail -1 | grep -oP 'Progressive:\s*\K[0-9]+' || echo "0")
-			v_tff=$(echo "$v_tff" | tr -d '[:space:]'); v_bff=$(echo "$v_bff" | tr -d '[:space:]'); v_prog=$(echo "$v_prog" | tr -d '[:space:]')
-
-			[[ "$v_tff" =~ ^[0-9]+$ ]] && [[ "$v_bff" =~ ^[0-9]+$ ]] && [[ "$v_prog" =~ ^[0-9]+$ ]] || continue
-			v_combed=$((v_combed + v_tff + v_bff))
-			v_total=$((v_total + v_tff + v_bff + v_prog))
-			v_samples=$((v_samples + 1))
-		done
-
-		if [[ $v_samples -gt 0 && $v_total -gt 0 ]]; then
-			local residual_pct=$((v_combed * 100 / v_total))
-			# Telecine if the matcher reconstructed nearly everything: low
-			# absolute residual AND a large relative collapse. True interlaced
-			# video can't satisfy both — its fields have no progressive frame to
-			# match back to, so combing barely moves.
-			# Two accept paths, because a flat absolute floor can't tell
-			# "telecine with cadence breaks" from "true interlaced video":
-			#
-			#   clean  — residual ≤8% with a ≥60% collapse. Uniformly telecined
-			#            film; the matcher reconstructed essentially everything.
-			#
-			#   ragged — residual ≤25% with a ≥75% collapse. The signature of
-			#            film that was telecined and then cut on video: the bulk
-			#            of the frames match back perfectly, but every edit point
-			#            orphans a field or two that fieldmatch can never pair.
-			#            Gunsmith Cats Bulletproof measures 98% → 11% here.
-			#            A true 60i source cannot reach this: each of its fields
-			#            is a distinct instant, so no pairing fieldmatch tries is
-			#            clean and the residual barely moves off the original.
-			#            The IVTC chain's yadif=deint=1 stage exists precisely to
-			#            mop up this residue, so admitting it is safe.
-			# Two outcomes, because "the fields pair up" and "there is a
-			# cadence safe to decimate" are different claims:
-			#
-			#   telecine       — residual ≤8% with a ≥60% collapse. The matcher
-			#                    reconstructed essentially everything, so a
-			#                    1-in-5 drop lands on real duplicates.
-			#
-			#   film-interlaced — residual ≤25% with a ≥75% collapse. The fields
-			#                    pair up (so this is film, not video) but the
-			#                    5-frame cadence is too broken to decimate: the
-			#                    repeat counter is starved and the file mixes
-			#                    film blocks, video blocks and soft-telecine
-			#                    pockets. Both target rates are wrong here —
-			#                    23.976 judders the video, 59.94 shimmers the
-			#                    film — so we keep the source rate and only
-			#                    remove combing. Gunsmith Cats Bulletproof
-			#                    measures 98% → 11% and lands here.
-			local collapse_pct=$(( (combed_pct - residual_pct) * 100 / combed_pct ))
-			if [[ $residual_pct -le 8 && $collapse_pct -ge 60 ]]; then
-				echo "        Residual combing ${residual_pct}% (was ${combed_pct}%, ${collapse_pct}% collapse) — telecine confirmed" >&2
-				echo "telecine"
-				return
-			fi
-			if [[ $residual_pct -le 25 && $collapse_pct -ge 75 ]]; then
-				echo "        Residual combing ${residual_pct}% (was ${combed_pct}%, ${collapse_pct}% collapse) — film origin, cadence too broken to decimate" >&2
-				echo "film-interlaced"
-				return
-			fi
-			echo "        Residual combing ${residual_pct}% (was ${combed_pct}%) — persists, true interlaced video" >&2
-		else
+		local trial
+		trial=$(fieldmatch_trial "$input" 400 0.20 0.40 0.60 0.80)
+		if [[ -z "$trial" ]]; then
 			echo "        Trial fieldmatch produced no usable samples — treating as not telecine" >&2
+			echo "none -"
+			return
 		fi
-		echo "none"
+
+		local r_tff r_bff order residual_pct
+		read -r r_tff r_bff <<<"$trial"
+		read -r order residual_pct <<<"$(choose_fieldmatch_order "$r_tff" "$r_bff" "$tag_order" "$tag_known")"
+
+		# Two outcomes, because "the fields pair up" and "there is a cadence
+		# safe to decimate" are different claims:
+		#
+		#   telecine        — residual ≤8% with a ≥60% collapse. The matcher
+		#                     reconstructed essentially everything, so a
+		#                     1-in-5 drop lands on real duplicates.
+		#
+		#   film-interlaced — residual ≤25% with a ≥75% collapse. The fields
+		#                     pair up (so this is film, not video) but the
+		#                     5-frame cadence is too broken to decimate: the
+		#                     repeat counter is starved and the file mixes
+		#                     film blocks, video blocks and soft-telecine
+		#                     pockets. Both target rates are wrong here —
+		#                     23.976 judders the video, 59.94 shimmers the
+		#                     film — so we keep the source rate and only
+		#                     remove combing. Gunsmith Cats Bulletproof
+		#                     measures 98% → 11% and lands here.
+		#
+		# A true 60i source can reach neither: each of its fields is a distinct
+		# instant, so no pairing fieldmatch tries is clean and the residual
+		# barely moves off the original.
+		local collapse_pct=$(( (combed_pct - residual_pct) * 100 / combed_pct ))
+		if [[ $residual_pct -le 8 && $collapse_pct -ge 60 ]]; then
+			echo "        Residual combing ${residual_pct}% (was ${combed_pct}%, ${collapse_pct}% collapse, order=${order}) — telecine confirmed" >&2
+			echo "telecine $order"
+			return
+		fi
+		if [[ $residual_pct -le 25 && $collapse_pct -ge 75 ]]; then
+			echo "        Residual combing ${residual_pct}% (was ${combed_pct}%, ${collapse_pct}% collapse, order=${order}) — film origin, cadence too broken to decimate" >&2
+			echo "film-interlaced $order"
+			return
+		fi
+		echo "        Residual combing ${residual_pct}% (was ${combed_pct}%) at the better order — persists, true interlaced video" >&2
+		echo "none -"
 		return
 	fi
 
 	echo -e "    ${BOLD}Telecine:${RESET}    none (repeated ${repeated_pct}%, combed ${combed_pct}%)" >&2
-	echo "none"
+	echo "none -"
 }
 
-# Detect interlacing
+# Detect interlacing from the shared survey. Echoes tff, bff or progressive.
 detect_interlacing() {
-	local input="$1"
+	local input="$1" survey="$2"
+	local tt tb tp tu _rep _sc _st n
+	read -r tt tb tp tu _rep _sc _st n <<<"$survey"
 
-    # Get total duration
-    local duration=$(ffprobe -v quiet -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null)
-    duration=${duration//,/}
-
-    if ! [[ "$duration" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-	    echo "progressive"
-	    return
-    fi
-
-    # Sample at multiple points to catch localized noise/quality issues
-    # Sample at 20%, 40%, 60%, and 80% to avoid title cards and capture quality variations
-    local sample_points=("0.20" "0.40" "0.60" "0.80")
-    local total_tff=0
-    local total_bff=0
-    local total_prog=0
-    local total_undetermined=0
-    local samples_taken=0
-
-    for pct in "${sample_points[@]}"; do
-	    local seek_time=$(echo "scale=2; $duration * $pct" | bc 2>/dev/null || echo "0")
-
-	    if ! [[ "$seek_time" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-		    continue
-	    fi
-
-	# Analyze 300 frames per sample point
-	local idet_output=$(ffmpeg -ss "$seek_time" -i "$input" -vf idet -frames:v 300 -an -f null - 2>&1)
-
-	# Parse the "Multi frame detection" line
-	local tff_count=$(echo "$idet_output" | grep "Multi frame detection:" | tail -1 | grep -oP 'TFF:\s*\K[0-9]+' || echo "0")
-	local bff_count=$(echo "$idet_output" | grep "Multi frame detection:" | tail -1 | grep -oP 'BFF:\s*\K[0-9]+' || echo "0")
-	local prog_count=$(echo "$idet_output" | grep "Multi frame detection:" | tail -1 | grep -oP 'Progressive:\s*\K[0-9]+' || echo "0")
-	local undet_count=$(echo "$idet_output" | grep "Multi frame detection:" | tail -1 | grep -oP 'Undetermined:\s*\K[0-9]+' || echo "0")
-
-	# Clean values
-	tff_count=$(echo "$tff_count" | tr -d '[:space:]')
-	bff_count=$(echo "$bff_count" | tr -d '[:space:]')
-	prog_count=$(echo "$prog_count" | tr -d '[:space:]')
-	undet_count=$(echo "$undet_count" | tr -d '[:space:]')
-
-	# Validate and accumulate
-	if [[ "$tff_count" =~ ^[0-9]+$ ]] && [[ "$bff_count" =~ ^[0-9]+$ ]] && [[ "$prog_count" =~ ^[0-9]+$ ]] && [[ "$undet_count" =~ ^[0-9]+$ ]]; then
-		total_tff=$((total_tff + tff_count))
-		total_bff=$((total_bff + bff_count))
-		total_prog=$((total_prog + prog_count))
-		total_undetermined=$((total_undetermined + undet_count))
-		samples_taken=$((samples_taken + 1))
+	# If we couldn't get any valid samples, assume progressive
+	if [[ "${n:-0}" -eq 0 ]]; then
+		echo "progressive"
+		return
 	fi
-done
 
-    # If we couldn't get any valid samples, assume progressive
-    if [[ $samples_taken -eq 0 ]]; then
-	    echo "progressive"
-	    return
-    fi
+	local total=$((tt + tb + tp + tu))
+	local result="progressive"
+	if [[ $total -gt 0 ]]; then
+		local interlaced_pct=$(( (tt + tb) * 100 / total ))
+		local progressive_pct=$((tp * 100 / total))
+		local undetermined_pct=$((tu * 100 / total))
 
-    # Analyze aggregated results
-    local total=$((total_tff + total_bff + total_prog + total_undetermined))
-    local result="progressive"
-    if [[ $total -gt 0 ]]; then
-	    local interlaced_count=$((total_tff + total_bff))
-	    local interlaced_pct=$((interlaced_count * 100 / total))
-	    local progressive_pct=$((total_prog * 100 / total))
-	    local undetermined_pct=$((total_undetermined * 100 / total))
+		# If >5% of frames across all samples are interlaced, treat as interlaced
+		# True progressive content shows 0-1% interlaced (detection noise)
+		# Any significant interlacing (>5%) needs to be addressed
+		if [[ $interlaced_pct -gt 5 ]]; then
+			if [[ $tt -gt $tb ]]; then
+				result="tff"
+			else
+				result="bff"
+			fi
+		fi
 
-	# If >5% of frames across all samples are interlaced, treat as interlaced
-	# True progressive content shows 0-1% interlaced (detection noise)
-	# Any significant interlacing (>5%) needs to be addressed
-	if [[ $interlaced_pct -gt 5 ]]; then
-		if [[ $total_tff -gt $total_bff ]]; then
-			result="tff"
-		else
-			result="bff"
+		echo -e "    ${BOLD}Interlacing:${RESET} ${result} (${interlaced_pct}% interlaced, ${progressive_pct}% progressive, ${undetermined_pct}% undetermined)" >&2
+		# Past the detection threshold but mostly progressive: every frame gets
+		# deinterlaced, softening the majority that never needed it. Flagged rather
+		# than decided — see resolve_deint_scope for why this isn't automated.
+		if [[ "$result" != "progressive" && "$interlaced_pct" -lt 25 && "$ADAPTIVE_DEINTERLACE" != "true" ]]; then
+			echo -e "        ${YELLOW}Note: mostly progressive — if output looks soft, retry with --adaptive-deinterlace${RESET}" >&2
 		fi
 	fi
 
-	echo -e "    ${BOLD}Interlacing:${RESET} ${result} (${interlaced_pct}% interlaced, ${progressive_pct}% progressive, ${undetermined_pct}% undetermined)" >&2
-	# Past the detection threshold but mostly progressive: every frame gets
-	# deinterlaced, softening the majority that never needed it. Flagged rather
-	# than decided — see resolve_deint_scope for why this isn't automated.
-	if [[ "$result" != "progressive" && "$interlaced_pct" -lt 25 && "$ADAPTIVE_DEINTERLACE" != "true" ]]; then
-		echo -e "        ${YELLOW}Note: mostly progressive — if output looks soft, retry with --adaptive-deinterlace${RESET}" >&2
-	fi
-    fi
-
-    echo "$result"
+	echo "$result"
 }
-
-# Fraction of frames showing combing, as a motion proxy. Localized combing means
-# objects moving against a static background; near-total combing means the whole
-# frame is in motion (pans, scrolls, camera moves). That distinction is what
-# decides the deinterlacer, because a motion-adaptive filter weighs a temporal
-# estimate against a spatial one per pixel, and global motion makes co-located
-# pixels differ everywhere — so the motion test fires on everything, the temporal
-# path is rejected, and the filter degrades into a plain spatial interpolator.
-# Spatial reconstruction is the one job nnedi does markedly better.
-#
-# An earlier version paired this with a bitrate-based "cleanliness" measure meant
-# to keep nnedi away from grainy sources it would sharpen into artifacts. That
-# was unsound: the sample was encoded while still interlaced, and combing is the
-# most expensive thing in such a frame, so the bitrate mostly measured combing —
-# the very quantity below. The two tests moved together and the pair could only
-# ever veto itself. Measuring motion alone is honest about what is being tested.
-#
-# Echoes a percentage, or "" if the sample fails.
-measure_motion_pct() {
-	local input="$1"
-	local thres="${2:-}"
-	local idet_args="idet"
-	[[ -n "$thres" ]] && idet_args="idet=intl_thres=${thres}"
-	local duration rc=0
-	duration=$(ffprobe -v quiet -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null) || true
-	duration=${duration//,/}
-	if ! [[ "$duration" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-		echo "        profile: no usable duration" >&2; echo ""; return
-	fi
-
-	local seek
-	seek=$(echo "scale=2; $duration * 0.45" | bc 2>/dev/null) || true
-	[[ "$seek" =~ ^[0-9]+\.?[0-9]*$ ]] || seek="0"
-
-	local out
-	out=$(ffmpeg -nostdin -ss "$seek" -i "$input" -vf "$idet_args" -frames:v 250 \
-		-an -sn -f null - 2>&1) || rc=$?
-			if [[ $rc -ne 0 ]]; then
-				echo "        profile: idet sample failed (rc=${rc})" >&2; echo ""; return
-			fi
-
-			local matches idet_line
-			matches=$(grep "Multi frame detection:" <<<"$out" || true)
-			idet_line="${matches##*$'\n'}"
-			[[ -n "$idet_line" ]] || { echo "        profile: idet produced no summary" >&2; echo ""; return; }
-
-			local t b pr
-			t=$(grep -oP 'TFF:\s*\K[0-9]+' <<<"$idet_line" || echo "")
-			b=$(grep -oP 'BFF:\s*\K[0-9]+' <<<"$idet_line" || echo "")
-			pr=$(grep -oP 'Progressive:\s*\K[0-9]+' <<<"$idet_line" || echo "")
-			if ! [[ "$t" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ && "$pr" =~ ^[0-9]+$ ]]; then
-				echo "        profile: could not parse idet summary" >&2; echo ""; return
-			fi
-
-			local frames=$((t + b + pr))
-			[[ $frames -eq 0 ]] && { echo "        profile: empty sample" >&2; echo ""; return; }
-
-			echo "$(( (t + b) * 100 / frames ))"
-		}
 
 # Resolve how much of the stream the deinterlacer touches: every frame, or only
 # those flagged interlaced. Left to the user, because the per-frame flags are
@@ -1386,41 +1743,59 @@ measure_motion_pct() {
 # flags with nothing behind the verdict. Combing is trivially visible in the
 # output, so this is a judgement the viewer makes better than the tool.
 resolve_deint_scope() {
-	[[ "$ADAPTIVE_DEINTERLACE" == "true" ]] && echo "interlaced" || echo "all"
+	if [[ "$ADAPTIVE_DEINTERLACE" == "true" ]]; then
+		echo "interlaced"
+	else
+		echo "all"
+	fi
 }
 
-
 # Choose a deinterlacer for this source. An explicit --deinterlacer always wins;
-# "auto" profiles the content. nnedi is selected only when the source is BOTH
-# motion-dominated (temporal path unavailable, so spatial quality is all that is
-# left) AND clean (nothing for it to amplify). Everything else gets bwdif, whose
-# worst case — soft and a little blocky — is milder than nnedi's worst case of
-# rendering compression artifacts as confident detail.
+# "auto" uses the fraction of combed frames in the shared survey as a motion
+# proxy. Localized combing means objects moving against a static background;
+# near-total combing means the whole frame is in motion (pans, scrolls, camera
+# moves). That distinction decides the filter, because a motion-adaptive filter
+# weighs a temporal estimate against a spatial one per pixel, and global motion
+# makes co-located pixels differ everywhere — so the motion test fires on
+# everything, the temporal path is rejected, and the filter degrades into a
+# plain spatial interpolator. Spatial reconstruction is the one job nnedi does
+# markedly better. Everything else gets bwdif, whose worst case — soft and a
+# little blocky — is milder than nnedi's worst case of rendering compression
+# artifacts as confident detail.
+#
+# (An earlier version paired this with a bitrate-based "cleanliness" measure.
+# That was unsound: the sample was encoded while still interlaced, and combing
+# is the most expensive thing in such a frame, so the bitrate mostly measured
+# combing — the very quantity used here. Measuring motion alone is honest about
+# what is being tested.)
 select_deinterlacer() {
-	local input="$1"
+	local input="$1" survey="${2:-}"
 	if [[ "$DEINTERLACER" != "auto" ]]; then
 		echo "$DEINTERLACER"
 		return
 	fi
 
-	local combed
-	combed=$(measure_motion_pct "$input")
-	if ! [[ "$combed" =~ ^[0-9]+$ ]]; then
+	local tt tb tp _tu _rep sc st n
+	read -r tt tb tp _tu _rep sc st n <<<"$survey"
+	local frames=$(( ${tt:-0} + ${tb:-0} + ${tp:-0} ))
+	if [[ "${n:-0}" -eq 0 || $frames -eq 0 ]]; then
 		echo -e "    ${BOLD}Filter:${RESET}      bwdif (motion profile unavailable — using safe default)" >&2
 		echo "bwdif"
 		return
 	fi
+	local combed=$(( (tt + tb) * 100 / frames ))
 
 	# The combing figure doubles as the motion proxy, which only holds while the
 	# combing is strong enough to detect. A transfer whose combing is faint reads
 	# as low motion no matter how much movement it actually contains, and the
 	# selection below is then resting on a number that means nothing. Detect that
 	# case and say so rather than pretending the estimate is sound.
-	local sensitive
-	sensitive=$(measure_motion_pct "$input" "$FAINT_COMB_PROBE_THRES")
-	if [[ "$sensitive" =~ ^[0-9]+$ ]] && [[ $((sensitive - combed)) -ge $FAINT_COMB_GAP ]]; then
-		echo -e "        ${YELLOW}Faint combing (${combed}% at standard detection, ${sensitive}% at high sensitivity)${RESET}" >&2
-		echo -e "        ${YELLOW}Motion estimate unreliable — if edges look blocky, try --deinterlacer nnedi${RESET}" >&2
+	if [[ "${st:-0}" -gt 0 ]]; then
+		local sensitive=$((sc * 100 / st))
+		if [[ $((sensitive - combed)) -ge $FAINT_COMB_GAP ]]; then
+			echo -e "        ${YELLOW}Faint combing (${combed}% at standard detection, ${sensitive}% at high sensitivity)${RESET}" >&2
+			echo -e "        ${YELLOW}Motion estimate unreliable — if edges look blocky, try --deinterlacer nnedi${RESET}" >&2
+		fi
 	fi
 
 	if [[ $combed -ge $AUTO_DEINT_MOTION_PCT ]]; then
@@ -1437,6 +1812,9 @@ select_deinterlacer() {
 #   $1 field_order : "tff", "bff", or "auto"
 #   $2 rate        : "field" (double-rate, one frame per field) or
 #                    "frame" (single-rate, one frame per frame). Default frame.
+#   $3 choice      : bwdif, nnedi, yadif (auto → bwdif)
+#   $4 deint scope : all or interlaced
+#   $5 reflag      : true to re-derive the interlaced flag with idet first
 apply_deinterlacer() {
 	local field_order="$1"
 	local rate="${2:-frame}"
@@ -1458,7 +1836,7 @@ apply_deinterlacer() {
 	local mode
 	if [[ "$rate" == "field" ]]; then
 		mode="1"
-		[[ "$nnedi_field" != "a" ]] && nnedi_field="${nnedi_field}f" || nnedi_field="af"
+		nnedi_field="${nnedi_field}f"
 	else
 		mode="0"
 	fi
@@ -1527,149 +1905,119 @@ apply_deinterlacer() {
 detect_crop() {
 	local input="$1"
 
-    # Get total duration
-    local duration=$(ffprobe -v quiet -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null)
-    duration=${duration//,/}
+	# Sample at 25%, 50%, and 75% to avoid title cards and get representative content
+	declare -A crop_results=()
+	local seek crop_line w h x y area
 
-    if ! [[ "$duration" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-	    echo ""
-	    return
-    fi
+	while read -r seek; do
+		# Don't use -v quiet here - we need the cropdetect output!
+		crop_line=$(ffmpeg -nostdin -hide_banner -ss "$seek" -i "$input" -map 0:V:0 -vf cropdetect=0.1:16:100 \
+			-frames:v 200 -an -sn -dn -f null - 2>&1 | grep 'crop=' | tail -20 | sort | uniq -c | sort -nr | head -1 | grep -o 'crop=[0-9:]*' | cut -d'=' -f2 || true)
+		[[ -n "$crop_line" ]] || continue
+		IFS=: read -r w h x y <<<"$crop_line"
+		if [[ "$w" =~ ^[0-9]+$ && "$h" =~ ^[0-9]+$ && "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]]; then
+			# Store crop with its area (use as key to deduplicate)
+			area=$((w * h))
+			crop_results[$area]="$w:$h:$x:$y"
+		fi
+	done < <(seek_points "$input" 0.25 0.50 0.75)
 
-    # Sample at 25%, 50%, and 75% to avoid title cards and get representative content
-    local sample_points=("0.25" "0.50" "0.75")
-    declare -A crop_results
+	# Find the crop with the largest area (least aggressive crop)
+	local max_area=0
+	local best_crop=""
 
-    for pct in "${sample_points[@]}"; do
-	    local seek_time=$(echo "scale=2; $duration * $pct" | bc 2>/dev/null || echo "0")
+	for area in "${!crop_results[@]}"; do
+		if [[ $area -gt $max_area ]]; then
+			max_area=$area
+			best_crop="${crop_results[$area]}"
+		fi
+	done
 
-	    if ! [[ "$seek_time" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-		    continue
-	    fi
-
-	# Don't use -v quiet here - we need the cropdetect output!
-	local crop_line=$(ffmpeg -ss "$seek_time" -i "$input" -vf cropdetect=0.1:16:100 -frames:v 200 -f null - 2>&1 | grep 'crop=' | tail -20 | sort | uniq -c | sort -nr | head -1 | grep -o 'crop=[0-9:]*' | cut -d'=' -f2)
-
-	if [[ -n "$crop_line" ]]; then
-		local w=$(echo "$crop_line" | cut -d: -f1)
-		local h=$(echo "$crop_line" | cut -d: -f2)
-		local x=$(echo "$crop_line" | cut -d: -f3)
-		local y=$(echo "$crop_line" | cut -d: -f4)
-
-	    # Validate
-	    if [[ -n "$w" && -n "$h" && -n "$x" && -n "$y" ]]; then
-		    w=${w//,/}
-		    h=${h//,/}
-		    x=${x//,/}
-		    y=${y//,/}
-
-		    if [[ "$w" =~ ^[0-9]+$ ]] && [[ "$h" =~ ^[0-9]+$ ]] && [[ "$x" =~ ^[0-9]+$ ]] && [[ "$y" =~ ^[0-9]+$ ]]; then
-			    # Store crop with its area (use as key to deduplicate)
-			    local area=$((w * h))
-			    crop_results[$area]="$w:$h:$x:$y"
-		    fi
-	    fi
+	if [[ -z "$best_crop" ]]; then
+		echo ""
+		return
 	fi
-done
 
-    # Find the crop with the largest area (least aggressive crop)
-    local max_area=0
-    local best_crop=""
+	IFS=: read -r w h x y <<<"$best_crop"
 
-    for area in "${!crop_results[@]}"; do
-	    if [[ $area -gt $max_area ]]; then
-		    max_area=$area
-		    best_crop="${crop_results[$area]}"
-	    fi
-    done
+	# Round dimensions down to a multiple of 16 (encoder/VAAPI alignment).
+	w=$((w - (w % 16)))
+	h=$((h - (h % 16)))
 
-    if [[ -z "$best_crop" ]]; then
-	    echo ""
-	    return
-    fi
+	# Force even offsets: 4:2:0 chroma is subsampled 2×2, so an odd x/y shifts
+	# chroma against luma → colored fringing along the crop edges. Rounding
+	# down is always in-bounds because w/h were only shrunk.
+	#
+	# Field parity is no longer a concern here: the crop is applied AFTER
+	# inverse telecine / deinterlacing (see build_vf), on progressive frames.
+	# Cropping first was subtly wrong for interlaced 4:2:0 even with an even
+	# offset — chroma rows alternate between fields, so a y offset of 2 mod 4
+	# keeps luma parity but pairs each field's luma with the other field's
+	# chroma, which shows up as color ghosting on motion.
+	x=$((x - (x % 2)))
+	y=$((y - (y % 2)))
 
-    # Parse the best crop
-    local w=$(echo "$best_crop" | cut -d: -f1)
-    local h=$(echo "$best_crop" | cut -d: -f2)
-    local x=$(echo "$best_crop" | cut -d: -f3)
-    local y=$(echo "$best_crop" | cut -d: -f4)
+	# Get original dimensions
+	local orig_w orig_h
+	orig_w=$(probe_value "$input" v:0 width)
+	orig_h=$(probe_value "$input" v:0 height)
 
-    # Round dimensions down to a multiple of 16 (encoder/VAAPI alignment).
-    w=$((w - (w % 16)))
-    h=$((h - (h % 16)))
+	# Validate they're numbers
+	if ! [[ "$orig_w" =~ ^[0-9]+$ ]] || ! [[ "$orig_h" =~ ^[0-9]+$ ]]; then
+		echo ""
+		return
+	fi
 
-    # Force even offsets. Two reasons, both of which bite the downstream chain:
-    #   • 4:2:0 chroma is subsampled 2×2, so an odd x/y shifts chroma against
-    #     luma → colored fringing along the crop edges.
-    #   • An odd vertical offset swaps which line is the "top" field, inverting
-    #     parity for fieldmatch/yadif and leaving residual combing that
-    #     survives the whole pipeline.
-    # Rounding down is always in-bounds here because w/h were only shrunk, so
-    # the right/bottom edge can never exceed the source.
-    x=$((x - (x % 2)))
-    y=$((y - (y % 2)))
+	# If crop matches original dimensions, no crop needed
+	if [[ "$w" -eq "$orig_w" && "$h" -eq "$orig_h" ]]; then
+		echo -e "    ${BOLD}Crop:${RESET}        none needed (source ${orig_w}x${orig_h})" >&2
+		echo ""
+		return
+	fi
 
-    # Get original dimensions
-    local orig_w=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=width -of csv=p=0 "$input" | head -1)
-    local orig_h=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=height -of csv=p=0 "$input" | head -1)
-
-    # Remove any commas from locale-formatted numbers
-    orig_w=${orig_w//,/}
-    orig_h=${orig_h//,/}
-
-    # Validate they're numbers
-    if ! [[ "$orig_w" =~ ^[0-9]+$ ]] || ! [[ "$orig_h" =~ ^[0-9]+$ ]]; then
-	    echo ""
-	    return
-    fi
-
-    # If crop matches original dimensions, no crop needed
-    if [[ "$w" -eq "$orig_w" && "$h" -eq "$orig_h" ]]; then
-	    echo -e "    ${BOLD}Crop:${RESET}        none needed (source ${orig_w}x${orig_h})" >&2
-	    echo ""
-	    return
-    fi
-
-    echo -e "    ${BOLD}Crop:${RESET}        ${w}:${h}:${x}:${y} (source ${orig_w}x${orig_h})" >&2
-    echo "$w:$h:$x:$y"
+	echo -e "    ${BOLD}Crop:${RESET}        ${w}:${h}:${x}:${y} (source ${orig_w}x${orig_h})" >&2
+	echo "$w:$h:$x:$y"
 }
 
 # Check and download nnedi3 weights file if needed
 ensure_nnedi_weights() {
 	# Check if file exists and is valid
 	if [[ -f "$NNEDI_WEIGHTS_FILE" ]]; then
-		local current_sha256=$(sha256sum "$NNEDI_WEIGHTS_FILE" 2>/dev/null | cut -d' ' -f1)
+		local current_sha256
+		current_sha256=$(sha256sum "$NNEDI_WEIGHTS_FILE" 2>/dev/null | cut -d' ' -f1)
 		if [[ "$current_sha256" == "$NNEDI_WEIGHTS_SHA256" ]]; then
 			return 0  # File exists and is valid
 		fi
 		echo "    Existing nnedi3_weights.bin failed verification, redownloading..." >&2
 	fi
 
-    # Create directory if needed
-    mkdir -p "$NNEDI_WEIGHTS_DIR" 2>/dev/null || {
-	    echo "    Cannot create directory $NNEDI_WEIGHTS_DIR" >&2
+	# Create directory if needed
+	mkdir -p "$NNEDI_WEIGHTS_DIR" 2>/dev/null || {
+		echo "    Cannot create directory $NNEDI_WEIGHTS_DIR" >&2
 		return 1
 	}
 
 	echo "    Downloading nnedi3_weights.bin..." >&2
 
-    # Try primary source (dubhater's repository)
-    if curl -f -L -o "$NNEDI_WEIGHTS_FILE.tmp" \
-	    "https://github.com/dubhater/vapoursynth-nnedi3/raw/master/src/nnedi3_weights.bin" 2>/dev/null; then
+	# Try primary source (dubhater's repository). Bounded, so a stalled
+	# connection can't hang an unattended run indefinitely.
+	if curl -f -L --connect-timeout 15 --max-time 120 -o "$NNEDI_WEIGHTS_FILE.tmp" \
+		"https://github.com/dubhater/vapoursynth-nnedi3/raw/master/src/nnedi3_weights.bin" 2>/dev/null; then
 
-	# Verify download
-	local downloaded_sha256=$(sha256sum "$NNEDI_WEIGHTS_FILE.tmp" 2>/dev/null | cut -d' ' -f1)
-	if [[ "$downloaded_sha256" == "$NNEDI_WEIGHTS_SHA256" ]]; then
-		mv "$NNEDI_WEIGHTS_FILE.tmp" "$NNEDI_WEIGHTS_FILE"
-		echo "    Successfully downloaded and verified nnedi3_weights.bin" >&2
-		return 0
+		# Verify download
+		local downloaded_sha256
+		downloaded_sha256=$(sha256sum "$NNEDI_WEIGHTS_FILE.tmp" 2>/dev/null | cut -d' ' -f1)
+		if [[ "$downloaded_sha256" == "$NNEDI_WEIGHTS_SHA256" ]]; then
+			mv "$NNEDI_WEIGHTS_FILE.tmp" "$NNEDI_WEIGHTS_FILE"
+			echo "    Successfully downloaded and verified nnedi3_weights.bin" >&2
+			return 0
+		fi
+		echo "    Downloaded file failed verification" >&2
 	fi
 	rm -f "$NNEDI_WEIGHTS_FILE.tmp"
-	echo "    Downloaded file failed verification" >&2
-    fi
 
-    echo "    Failed to download nnedi3_weights.bin" >&2
-    return 1
+	echo "    Failed to download nnedi3_weights.bin" >&2
+	return 1
 }
 
 # Check whether a named filter exists in this ffmpeg build.
@@ -1687,128 +2035,69 @@ check_filter_available() {
 	[[ "$ffmpeg_output" =~ $re ]]
 }
 
-# Check if nnedi deinterlacer is available
+# Check if nnedi deinterlacer is available (the weights are fetched on demand)
 check_nnedi_available() {
-	# Only check if nnedi filter exists in ffmpeg
-	# Don't check weights file here - we'll download it when needed
-	# Capture output first to avoid pipeline issues with set -euo pipefail
-	local ffmpeg_output
-	ffmpeg_output=$(ffmpeg -hide_banner -filters 2>&1) || return 1
-	# In-shell match: piping into `grep -q` can trip SIGPIPE under pipefail once
-	# the filter list outgrows the pipe buffer, inverting the result.
-	[[ "$ffmpeg_output" == *nnedi* ]] && return 0
-	return 1
+	check_filter_available nnedi
 }
 
-# Build video filter chain - works for both VAAPI and software encoding
-build_vf() {
+# Make sure the shared idet survey exists. Relies on bash's dynamic scoping:
+# reads $input and fills $survey in the calling analyze_video, so the survey
+# is only paid for when some decision actually needs it.
+ensure_survey() {
+	[[ -n "$survey" ]] || survey=$(idet_survey "$input")
+}
+
+# Analyze a source's video once: crop geometry and the field-processing chain
+# (inverse telecine or deinterlace, or nothing). Encoder-independent, so the
+# result is cached per source file by the caller and reused for every
+# chapter-split segment and for a software retry.
+# Echoes "CROP<US>CHAIN" (US = \x1f); either part may be empty.
+analyze_video() {
 	local input="$1"
-	local encoder_type="$2"  # "vaapi" or "software"
-	local bit_depth="$3"
-	local vf=""
-	local vf_cpu=""  # CPU-side filters (before hwupload)
+	local survey="" crop="" chain=""
 
-    # Get height for later use
-    local height=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=height -of csv=p=0 "$input" | head -1)
-    height=${height//,/}
+	echo "  Analyzing source content (crop, interlacing, telecine)..." >&2
 
-    # Which frame-dropper to append after inverse telecine. mpdecimate drops
-    # only near-duplicate frames (adaptive, → VFR), decimate drops a fixed
-    # 1-in-5 (→ 23.976 CFR). The caller turns VFR on by detecting "mpdecimate"
-    # in the returned filter string. See IVTC_MODE for the tradeoff.
-    local ivtc_decimator="mpdecimate"
-    [[ "$IVTC_MODE" == "fixed" ]] && ivtc_decimator="decimate"
-
-    # Display analysis phase message
-    echo "  Analyzing source content (crop, interlacing, telecine)..." >&2
-
-    # Crop detection (always done on CPU first)
-    if [[ "$DETECT_CROP" == "true" ]]; then
-	    local crop=$(detect_crop "$input")
-	    if [[ -n "$crop" ]]; then
-		    vf_cpu="crop=$crop"
-	    fi
-    fi
-
-    # For VAAPI, HEVC wants the coded surface aligned to 16 pixels. We compute
-    # the target here but DO NOT insert the alignment filter yet: it must land
-    # AFTER any inverse-telecine/deinterlace step. Scaling or trimming a frame
-    # that still has interlaced field structure combs it permanently. We also
-    # switched from scale-down to pad-up (see the deferred block below) so we
-    # never throw away picture rows — note 1080 is not a multiple of 16
-    # (67.5×16), so the old code was silently scaling nearly every 1080p source
-    # to 1072 and losing 8 rows.
-    local vaapi_need_align=false
-    local vaapi_aligned_width="" vaapi_aligned_height="" vaapi_src_width="" vaapi_src_height=""
-    if [[ "$encoder_type" == "vaapi" ]]; then
-	    local current_width current_height
-	    if [[ -n "$vf_cpu" && "$vf_cpu" =~ crop=([0-9]+):([0-9]+) ]]; then
-		    current_width="${BASH_REMATCH[1]}"
-		    current_height="${BASH_REMATCH[2]}"
-	    else
-		    current_width=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=width -of csv=p=0 "$input" | head -1)
-		    current_height=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=height -of csv=p=0 "$input" | head -1)
-		    current_width=${current_width//,/}
-		    current_height=${current_height//,/}
-	    fi
-
-	    # Round UP to the next multiple of 16 — pad rather than crop.
-	    vaapi_aligned_width=$(( ( (current_width + 15) / 16 ) * 16 ))
-	    vaapi_aligned_height=$(( ( (current_height + 15) / 16 ) * 16 ))
-	    vaapi_src_width="$current_width"
-	    vaapi_src_height="$current_height"
-	    if [[ "$vaapi_aligned_width" -ne "$current_width" || "$vaapi_aligned_height" -ne "$current_height" ]]; then
-		    vaapi_need_align=true
-	    fi
-    fi
-
-    if [[ "$encoder_type" == "vaapi" ]]; then
-	    # ────────────────────────────────────────────────────────────
-	    # VAAPI PATH: Deinterlace on CPU before hwupload
-	    # deinterlace_vaapi is avoided: AMD's VAAPI implementation has
-	    # poor/broken support for it, especially on 10-bit surfaces.
-	    # CPU deinterlacing → progressive frames → hwupload is more
-	    # reliable and respects the user's DEINTERLACER setting.
-	    # ────────────────────────────────────────────────────────────
-
-	# Determine if we should check for telecine. "auto" now scans at any
-	# resolution — the most common telecine in an archiving workflow is 1080i
-	# film off broadcast/Blu-ray, and the repeated-field cadence is just as
-	# reliable at HD as at SD. detect_telecine's own rate prior keeps it from
-	# firing on PAL or already-progressive film.
-	local should_check_telecine=false
-	if [[ "$DETECT_PULLDOWN" == "true" || "$DETECT_PULLDOWN" == "auto" || "$DETECT_PULLDOWN" == "always" ]]; then
-		should_check_telecine=true
+	if [[ "$DETECT_CROP" == "true" ]]; then
+		crop=$(detect_crop "$input")
 	fi
 
-	# Field order for fieldmatch comes from the container when it's tagged,
-	# falling back to TFF (the near-universal NTSC telecine order).
-	local fm_order
-	fm_order=$(get_field_order "$input"); fm_order="${fm_order:-tff}"
+	# Which frame-dropper follows inverse telecine. mpdecimate drops only
+	# near-duplicate frames (adaptive, → VFR), decimate drops a fixed 1-in-5
+	# (→ 23.976 CFR). The caller turns VFR on by finding "mpdecimate" in the
+	# filter string. See IVTC_MODE for the tradeoff.
+	#
+	# mpdecimate is capped at one drop in five (max=-5: at least four kept
+	# frames between drops), which is exactly the 3:2 duplicate spacing.
+	# Uncapped, it drops every frame that differs from the last KEPT frame by
+	# less than its thresholds — so a slow fade or a slow pan, whose per-frame
+	# change sits under them, is decimated into visible steps (a 300-frame
+	# one-level-per-frame fade kept 19 frames uncapped, 240 capped).
+	local ivtc_decimator="mpdecimate=max=-5"
+	[[ "$IVTC_MODE" == "fixed" ]] && ivtc_decimator="decimate"
 
-	# Check for telecine first
-	local telecine="none"
-	local skip_interlace=false
-	if [[ "$should_check_telecine" == "true" ]]; then
-		telecine=$(detect_telecine "$input")
+	local telecine="none" fm_order="-" skip_interlace=false
+	if [[ "$DETECT_PULLDOWN" != "false" ]]; then
+		[[ "$DETECT_PULLDOWN" == "always" ]] || ensure_survey
+		read -r telecine fm_order <<<"$(detect_telecine "$input" "$survey")"
 		if [[ "$telecine" == "telecine" ]]; then
 			# Telecine MUST be done on CPU (no GPU equivalent). IVTC:
 			# fieldmatch reconstructs progressive frames, the deinterlacer
 			# cleans the orphans it couldn't match, the decimator drops the
 			# pulldown duplicates.
 			#
-			# The cleanup runs at fieldmatch's own field order, not at the
+			# The cleanup runs at fieldmatch's own (measured) order, not at the
 			# per-frame flags: an orphan is by definition a frame fieldmatch
 			# could not pair, and deinterlacing it at the opposite parity leaves
 			# the combing in place rather than removing it. Frame rate is fixed
 			# here because the decimator downstream expects one frame in per
 			# frame out.
+			[[ "$DEINTERLACER" == "auto" ]] && ensure_survey
 			local ivtc_cleanup
-			ivtc_cleanup=$(apply_deinterlacer "$fm_order" "frame" "$(select_deinterlacer "$input")" "interlaced")
+			ivtc_cleanup=$(apply_deinterlacer "$fm_order" "frame" "$(select_deinterlacer "$input" "$survey")" "interlaced")
 			[[ -z "$ivtc_cleanup" ]] && ivtc_cleanup="yadif=mode=0:parity=0:deint=interlaced"
-			[[ -n "$vf_cpu" ]] && vf_cpu="$vf_cpu,"
-			vf_cpu="${vf_cpu}fieldmatch=order=${fm_order}:mode=${FIELDMATCH_MODE}:combmatch=full,${ivtc_cleanup},${ivtc_decimator}"
-			echo "        Inverse telecine via fieldmatch + cleanup + ${ivtc_decimator} (CPU, will be slower)" >&2
+			chain="fieldmatch=order=${fm_order}:mode=${FIELDMATCH_MODE}:combmatch=full,${ivtc_cleanup},${ivtc_decimator}"
+			echo "        Inverse telecine via fieldmatch + cleanup + ${ivtc_decimator%%=*} (CPU)" >&2
 			skip_interlace=true
 		elif [[ "$telecine" == "film-interlaced" ]]; then
 			# Film origin without a decimatable cadence. Resampling to any
@@ -1819,212 +2108,175 @@ build_vf() {
 		fi
 	fi
 
-	# Deinterlace on CPU before hwupload. By the time we reach this branch,
-	# cadenced film has already been routed to IVTC above, so whatever remains
-	# flagged interlaced is treated as true video and gets the resolved rate.
-	if [[ "$ADAPTIVE_DEINTERLACE" == "true" && "$skip_interlace" == "false" ]]; then
-		echo -e "    ${BOLD}Interlacing:${RESET} forced adaptive (interlaced frames only)" >&2
-		local a_order a_conf
-		read -r a_order a_conf <<< "$(probe_field_parity "$input")"
-		[[ "$a_conf" == "low" ]] && FILM_RATE_LOCK="true"
-		[[ -n "$vf_cpu" ]] && vf_cpu="$vf_cpu,"
-		local a_filter=$(apply_deinterlacer "$a_order" "$(resolve_deint_rate "$input")" "$(select_deinterlacer "$input")" "interlaced" "true")
-		[[ -n "$a_filter" ]] && vf_cpu="${vf_cpu}${a_filter}"
-	elif [[ "$FORCE_DEINTERLACE" == "true" && "$skip_interlace" == "false" ]]; then
-		[[ -n "$vf_cpu" ]] && vf_cpu="$vf_cpu,"
-		local deint_rate=$(resolve_deint_rate "$input")
-		local deint_choice=$(select_deinterlacer "$input")
-		local deint_filter=$(apply_deinterlacer "$fm_order" "$deint_rate" "$deint_choice")
-		if [[ -n "$deint_filter" ]]; then
-			vf_cpu="${vf_cpu}${deint_filter}"
+	# Deinterlace (CPU). By the time we get here, cadenced film has already
+	# been routed to IVTC above, so whatever remains flagged interlaced is
+	# treated as true video and gets the resolved rate. Every branch resolves
+	# parity by measurement and treats an unresolvable parity as a hard bar on
+	# field rate.
+	if [[ "$skip_interlace" == "false" ]]; then
+		local deint_filter="" p_order p_conf
+		if [[ "$ADAPTIVE_DEINTERLACE" == "true" ]]; then
+			echo -e "    ${BOLD}Interlacing:${RESET} forced adaptive (interlaced frames only)" >&2
+			read -r p_order p_conf <<<"$(probe_field_parity "$input")"
+			[[ "$p_conf" == "low" ]] && FILM_RATE_LOCK="true"
+			[[ "$DEINTERLACER" == "auto" ]] && ensure_survey
+			deint_filter=$(apply_deinterlacer "$p_order" "$(resolve_deint_rate "$input")" "$(select_deinterlacer "$input" "$survey")" "interlaced" "true")
+		elif [[ "$FORCE_DEINTERLACE" == "true" ]]; then
+			# Forced on a source detection called progressive, so the container
+			# tag is usually "progressive" and says nothing about order. Measure
+			# it; if that fails the lock keeps us at frame rate, where a wrong
+			# guess costs softness rather than judder.
+			echo -e "    ${BOLD}Interlacing:${RESET} forced (all frames)" >&2
+			read -r p_order p_conf <<<"$(probe_field_parity "$input")"
+			[[ "$p_conf" == "low" ]] && FILM_RATE_LOCK="true"
+			[[ "$DEINTERLACER" == "auto" ]] && ensure_survey
+			deint_filter=$(apply_deinterlacer "$p_order" "$(resolve_deint_rate "$input")" "$(select_deinterlacer "$input" "$survey")")
+		elif [[ "$DETECT_INTERLACING" == "true" ]]; then
+			ensure_survey
+			local interlacing
+			interlacing=$(detect_interlacing "$input" "$survey")
+			if [[ "$interlacing" == "tff" || "$interlacing" == "bff" ]]; then
+				# idet's TFF/BFF vote picked the parity here historically, but it
+				# has been observed voting unanimously for the order that
+				# measurably loses. Settle it by measurement instead.
+				read -r p_order p_conf <<<"$(probe_field_parity "$input")"
+				[[ "$p_order" == "tff" || "$p_order" == "bff" ]] && interlacing="$p_order"
+				[[ "$p_conf" == "low" ]] && FILM_RATE_LOCK="true"
+				deint_filter=$(apply_deinterlacer "$interlacing" "$(resolve_deint_rate "$input")" "$(select_deinterlacer "$input" "$survey")" "$(resolve_deint_scope)" "true")
+			fi
 		fi
-	elif [[ "$DETECT_INTERLACING" == "true" && "$skip_interlace" == "false" ]]; then
-		local interlacing=$(detect_interlacing "$input")
-		if [[ "$interlacing" == "tff" || "$interlacing" == "bff" ]]; then
-			# idet's TFF/BFF vote picked the parity here historically, but it
-			# has been observed voting unanimously for the order that
-			# measurably loses. Settle it by measurement instead, and treat an
-			# unresolvable parity as a hard bar on field rate.
-			local parity_order parity_conf
-			read -r parity_order parity_conf <<< "$(probe_field_parity "$input")"
-			[[ "$parity_order" == "tff" || "$parity_order" == "bff" ]] && interlacing="$parity_order"
-			[[ "$parity_conf" == "low" ]] && FILM_RATE_LOCK="true"
+		chain="$deint_filter"
+	fi
 
-			local deint_scope=$(resolve_deint_scope)
+	printf '%s\x1f%s\n' "$crop" "$chain"
+}
 
-			[[ -n "$vf_cpu" ]] && vf_cpu="$vf_cpu,"
-			local deint_rate=$(resolve_deint_rate "$input")
-			local deint_choice=$(select_deinterlacer "$input")
-			local deint_filter=$(apply_deinterlacer "$interlacing" "$deint_rate" "$deint_choice" "$deint_scope" "true")
-			if [[ -n "$deint_filter" ]]; then
-				vf_cpu="${vf_cpu}${deint_filter}"
+# Build the video filter chain for one encode from a cached analysis.
+#   $1 input, $2 encoder type (vaapi|software), $3 output bit depth,
+#   $4 analysis record from analyze_video
+#
+# Order matters: field processing → crop → VAAPI alignment pad → color
+# conversion → (VAAPI) format + hwupload. Anything that changes geometry must
+# come after the field processing, which needs the source's intact field
+# structure; see detect_crop for why that includes the crop.
+build_vf() {
+	local input="$1"
+	local encoder_type="$2"  # "vaapi" or "software"
+	local bit_depth="$3"
+	local analysis="$4"
+	local crop="" chain="" vf=""
+	IFS=$'\x1f' read -r crop chain <<<"$analysis"
+
+	local height
+	height=$(probe_value "$input" v:0 height)
+
+	[[ -n "$chain" ]] && vf="$chain"
+	[[ -n "$crop" ]] && vf="${vf:+$vf,}crop=$crop"
+
+	if [[ "$encoder_type" == "vaapi" ]]; then
+		# deinterlace_vaapi is avoided: AMD's VAAPI implementation has
+		# poor/broken support for it, especially on 10-bit surfaces. All field
+		# processing above already ran on the CPU.
+		#
+		# HEVC wants the coded surface aligned to 16 pixels. Pad up rather than
+		# scale down, so no picture rows are thrown away (1080 is not a
+		# multiple of 16; scaling used to cost nearly every 1080p source 8
+		# rows). The pad sits at the bottom-right; an explicit pad is
+		# predictable across ffmpeg/Mesa versions and the few added pixels cost
+		# nothing.
+		local cur_w cur_h
+		if [[ "$crop" =~ ^([0-9]+):([0-9]+) ]]; then
+			cur_w="${BASH_REMATCH[1]}"; cur_h="${BASH_REMATCH[2]}"
+		else
+			cur_w=$(probe_value "$input" v:0 width)
+			cur_h=$(probe_value "$input" v:0 height)
+		fi
+		if [[ "$cur_w" =~ ^[0-9]+$ && "$cur_h" =~ ^[0-9]+$ ]]; then
+			local al_w=$(( ( (cur_w + 15) / 16 ) * 16 ))
+			local al_h=$(( ( (cur_h + 15) / 16 ) * 16 ))
+			if [[ $al_w -ne $cur_w || $al_h -ne $cur_h ]]; then
+				vf="${vf:+$vf,}pad=${al_w}:${al_h}:0:0"
+				echo -e "    ${BOLD}Alignment:${RESET}   ${cur_w}x${cur_h} → ${al_w}x${al_h} (padded for VAAPI 16px)" >&2
 			fi
 		fi
 	fi
 
-	# Apply the deferred VAAPI alignment now — AFTER field processing — as a
-	# pad so we never comb or discard rows. The pad sits at the bottom-right;
-	# the encoder's conformance window would otherwise be the "right" answer,
-	# but an explicit pad is predictable across ffmpeg/Mesa versions and the
-	# few added pixels cost nothing.
-	if [[ "$vaapi_need_align" == "true" ]]; then
-		[[ -n "$vf_cpu" ]] && vf_cpu="$vf_cpu,"
-		vf_cpu="${vf_cpu}pad=${vaapi_aligned_width}:${vaapi_aligned_height}:0:0"
-		echo -e "    ${BOLD}Alignment:${RESET}   ${vaapi_src_width}x${vaapi_src_height} → ${vaapi_aligned_width}x${vaapi_aligned_height} (padded for VAAPI 16px)" >&2
-	fi
-
 	# Color space handling
-	local colorspace_conversion=$(get_colorspace_conversion "$input" "$height")
+	local colorspace_conversion
+	colorspace_conversion=$(get_colorspace_conversion "$input" "$height")
 	if [[ "$colorspace_conversion" == "hdr" ]]; then
-		# HDR content detected - preserve metadata without conversion
 		echo -e "    ${BOLD}Color space:${RESET} HDR — preserving metadata" >&2
 	elif [[ "$colorspace_conversion" == "bt709" || "$colorspace_conversion" == "bt601" ]]; then
 		# Source carries a legacy/mismatched tag — actually convert the pixels.
-		local cs_filter=""
+		# Convert straight to the output bit depth: converting in 8-bit and
+		# upshifting afterwards would bake 8-bit rounding (banding) into a
+		# 10-bit encode. An 8-bit output gets error-diffusion dither instead.
+		local cs_out=""
+		case "$bit_depth" in
+			10) cs_out=":format=yuv420p10" ;;
+			12) cs_out=":format=yuv420p12" ;;
+			*)  cs_out=":dither=fsb" ;;
+		esac
+		local cs_filter
 		if [[ "$colorspace_conversion" == "bt709" ]]; then
-			cs_filter="colorspace=space=bt709:primaries=bt709:trc=bt709:range=tv"
-			echo -e "    ${BOLD}Color space:${RESET} converting to BT.709 (HD standard)" >&2
+			cs_filter="colorspace=space=bt709:primaries=bt709:trc=bt709:range=tv${cs_out}"
+			echo -e "    ${BOLD}Color space:${RESET} converting to BT.709 (HD standard, ${bit_depth}-bit)" >&2
 		else
-			cs_filter="colorspace=space=smpte170m:primaries=smpte170m:trc=smpte170m:range=tv"
-			echo -e "    ${BOLD}Color space:${RESET} converting to BT.601 (SD standard)" >&2
+			cs_filter="colorspace=space=smpte170m:primaries=smpte170m:trc=smpte170m:range=tv${cs_out}"
+			echo -e "    ${BOLD}Color space:${RESET} converting to BT.601 (SD standard, ${bit_depth}-bit)" >&2
 		fi
-		[[ -n "$vf_cpu" ]] && vf_cpu="$vf_cpu,"
-		vf_cpu="${vf_cpu}${cs_filter}"
-	elif [[ "$colorspace_conversion" == "tag601" ]]; then
-		# Untagged SD — output tagged BT.601 in build_ffmpeg_command (no pixels touched)
-		echo -e "    ${BOLD}Color space:${RESET} untagged — tagging output as BT.601 (SD convention)" >&2
-	elif [[ "$colorspace_conversion" == "tag709" ]]; then
-		echo -e "    ${BOLD}Color space:${RESET} untagged — tagging output as BT.709 (HD convention)" >&2
-	fi
-
-	# Build complete filter chain: CPU processing → format → hwupload
-	[[ -n "$vf_cpu" ]] && vf="$vf_cpu,"
-	if [[ "$bit_depth" == "12" ]]; then
-		vf="${vf}format=p012le,hwupload"
-	elif [[ "$bit_depth" == "10" ]]; then
-		vf="${vf}format=p010le,hwupload"
-	else
-		vf="${vf}format=nv12,hwupload"
-	fi
-
-else
-	# ────────────────────────────────────────────────────────────
-	# SOFTWARE PATH: Use CPU filters with comprehensive color handling
-	# ────────────────────────────────────────────────────────────
-
-	vf="$vf_cpu"
-
-	# Determine if we should check for telecine (auto = any resolution; see
-	# the VAAPI branch for the rationale)
-	local should_check_telecine=false
-	if [[ "$DETECT_PULLDOWN" == "true" || "$DETECT_PULLDOWN" == "auto" || "$DETECT_PULLDOWN" == "always" ]]; then
-		should_check_telecine=true
-	fi
-
-	local fm_order
-	fm_order=$(get_field_order "$input"); fm_order="${fm_order:-tff}"
-
-	# Check for telecine first
-	local telecine="none"
-	local skip_interlace=false
-	if [[ "$should_check_telecine" == "true" ]]; then
-		telecine=$(detect_telecine "$input")
-		if [[ "$telecine" == "telecine" ]]; then
-			[[ -n "$vf" ]] && vf="$vf,"
-			local ivtc_cleanup
-			ivtc_cleanup=$(apply_deinterlacer "$fm_order" "frame" "$(select_deinterlacer "$input")" "interlaced")
-			[[ -z "$ivtc_cleanup" ]] && ivtc_cleanup="yadif=mode=0:parity=0:deint=interlaced"
-			vf="${vf}fieldmatch=order=${fm_order}:mode=${FIELDMATCH_MODE}:combmatch=full,${ivtc_cleanup},${ivtc_decimator}"
-			echo "        Inverse telecine via fieldmatch + cleanup + ${ivtc_decimator}" >&2
-			skip_interlace=true
-		elif [[ "$telecine" == "film-interlaced" ]]; then
-			FILM_RATE_LOCK="true"
-			echo "        Keeping source rate — deinterlace only, no decimation" >&2
+		vf="${vf:+$vf,}${cs_filter}"
+	elif [[ "$colorspace_conversion" == "tag601" || "$colorspace_conversion" == "tag709" ]]; then
+		# Untagged source: declare its color space by convention, on the FRAMES,
+		# at the head of the chain. setparams only rewrites metadata — no pixel
+		# is touched.
+		#
+		# Tagging only at the encoder (-colorspace etc.) used to be enough, but
+		# since ffmpeg 7.1 the CLI feeds those options into filter-graph format
+		# negotiation as a requirement on the output. Frames that arrive
+		# "unspecified" then no longer match, so the scaler auto-inserted for
+		# format=p010le/nv12 (or -pix_fmt) performs a real conversion from
+		# swscale's default assumption (BT.601) to BT.709, via an RGB48
+		# intermediate — visible as a flood of "No accelerated colorspace
+		# conversion found from yuv420p to bgr48le" — and on HD that shifts the
+		# colors of a picture that was BT.709 all along. Tagged frames already
+		# satisfy the requirement, so nothing converts. build_ffmpeg_command
+		# still sets the matching output options for older ffmpeg.
+		local tag_space tag_prim tag_trc
+		if [[ "$colorspace_conversion" == "tag709" ]]; then
+			tag_space="bt709"; tag_prim="bt709"; tag_trc="bt709"
+			echo -e "    ${BOLD}Color space:${RESET} untagged — tagging as BT.709 (HD convention)" >&2
+		else
+			tag_space="smpte170m"; tag_prim="smpte170m"; tag_trc="smpte170m"
+			if [[ "$height" =~ ^[0-9]+$ && $height -gt 480 ]]; then
+				tag_space="bt470bg"; tag_prim="bt470bg"
+			fi
+			echo -e "    ${BOLD}Color space:${RESET} untagged — tagging as BT.601 (SD convention)" >&2
 		fi
-	fi
-
-	# Check if adaptive deinterlacing is requested
-	if [[ "$ADAPTIVE_DEINTERLACE" == "true" && "$skip_interlace" == "false" ]]; then
-		# Force interlaced-only filtering regardless of detection, but still
-		# resolve parity, filter and rate the normal way.
-		echo -e "    ${BOLD}Interlacing:${RESET} forced adaptive (interlaced frames only)" >&2
-		local a_order a_conf
-		read -r a_order a_conf <<< "$(probe_field_parity "$input")"
-		[[ "$a_conf" == "low" ]] && FILM_RATE_LOCK="true"
-		[[ -n "$vf" ]] && vf="$vf,"
-		local a_filter=$(apply_deinterlacer "$a_order" "$(resolve_deint_rate "$input")" "$(select_deinterlacer "$input")" "interlaced" "true")
-		[[ -n "$a_filter" ]] && vf="${vf}${a_filter}"
-	elif [[ "$FORCE_DEINTERLACE" == "true" && "$skip_interlace" == "false" ]]; then
-		# Force deinterlacing without detection
-		[[ -n "$vf" ]] && vf="$vf,"
-		local deint_rate=$(resolve_deint_rate "$input")
-		local deint_choice=$(select_deinterlacer "$input")
-		local deint_filter=$(apply_deinterlacer "$fm_order" "$deint_rate" "$deint_choice")
-		if [[ -n "$deint_filter" ]]; then
-			vf="${vf}${deint_filter}"
-		fi
-	elif [[ "$DETECT_INTERLACING" == "true" && "$skip_interlace" == "false" ]]; then
-		local interlacing=$(detect_interlacing "$input")
-
-	    # Add deinterlacer if interlacing detected
-	    if [[ "$interlacing" == "tff" || "$interlacing" == "bff" ]]; then
-		    # Parity by measurement, not by idet's vote or the container tag.
-		    # Low confidence means the source has no single field order, which
-		    # bars field rate outright.
-		    local parity_order parity_conf
-		    read -r parity_order parity_conf <<< "$(probe_field_parity "$input")"
-		    [[ "$parity_order" == "tff" || "$parity_order" == "bff" ]] && interlacing="$parity_order"
-		    [[ "$parity_conf" == "low" ]] && FILM_RATE_LOCK="true"
-
-		    local deint_scope=$(resolve_deint_scope)
-
-		    [[ -n "$vf" ]] && vf="$vf,"
-		    local deint_rate=$(resolve_deint_rate "$input")
-		    local deint_choice=$(select_deinterlacer "$input")
-		    local deint_filter=$(apply_deinterlacer "$interlacing" "$deint_rate" "$deint_choice" "$deint_scope" "true")
-		    if [[ -n "$deint_filter" ]]; then
-			    vf="${vf}${deint_filter}"
-		    fi
-	    fi
-	fi
-
-	# Comprehensive color space handling for software encoding
-	local colorspace_conversion=$(get_colorspace_conversion "$input" "$height")
-
-	if [[ "$colorspace_conversion" == "hdr" ]]; then
-		# HDR content detected - preserve metadata without conversion
-		echo -e "    ${BOLD}Color space:${RESET} HDR — preserving metadata" >&2
-	elif [[ "$colorspace_conversion" == "bt709" || "$colorspace_conversion" == "bt601" ]]; then
-		# Add colorspace filter
-		local cs_filter=""
-		if [[ "$colorspace_conversion" == "bt709" ]]; then
-			cs_filter="colorspace=space=bt709:primaries=bt709:trc=bt709:range=tv"
-			echo -e "    ${BOLD}Color space:${RESET} converting to BT.709 (HD standard)" >&2
-		elif [[ "$colorspace_conversion" == "bt601" ]]; then
-			cs_filter="colorspace=space=smpte170m:primaries=smpte170m:trc=smpte170m:range=tv"
-			echo -e "    ${BOLD}Color space:${RESET} converting to BT.601 (SD standard)" >&2
-		fi
-		[[ -n "$vf" ]] && vf="$vf,"
-		vf="${vf}${cs_filter}"
-	elif [[ "$colorspace_conversion" == "tag601" ]]; then
-		echo -e "    ${BOLD}Color space:${RESET} untagged — tagging output as BT.601 (SD convention)" >&2
-	elif [[ "$colorspace_conversion" == "tag709" ]]; then
-		echo -e "    ${BOLD}Color space:${RESET} untagged — tagging output as BT.709 (HD convention)" >&2
-	elif [[ "$height" =~ ^[0-9]+$ ]] && [[ $height -le 576 ]]; then
+		vf="setparams=colorspace=${tag_space}:color_primaries=${tag_prim}:color_trc=${tag_trc}:range=tv${vf:+,$vf}"
+	elif [[ "$encoder_type" == "software" && "$height" =~ ^[0-9]+$ ]] && [[ $height -le 576 ]]; then
 		# Tagged SD with a compatible space: keep the matrix intact across the encode
-		[[ -n "$vf" ]] && vf="$vf,"
-		vf="${vf}scale=in_color_matrix=bt601:out_color_matrix=bt601:flags=lanczos"
+		vf="${vf:+$vf,}scale=in_color_matrix=bt601:out_color_matrix=bt601:flags=lanczos"
 		echo -e "    ${BOLD}Color space:${RESET} bt601 matrix preserved" >&2
 	fi
-    fi
 
-    echo "$vf"
+	if [[ "$encoder_type" == "vaapi" ]]; then
+		# CPU processing → format → hwupload
+		case "$bit_depth" in
+			12) vf="${vf:+$vf,}format=p012le,hwupload" ;;
+			10) vf="${vf:+$vf,}format=p010le,hwupload" ;;
+			*)  vf="${vf:+$vf,}format=nv12,hwupload" ;;
+		esac
+	fi
+
+	echo "$vf"
 }
 
 # Build x265 parameters
+#   $1 output bit depth, $2 source file (for HDR metadata)
 build_x265_params() {
 	local bit_depth="$1"
-	local height="$2"
+	local input="$2"
 	local bframes_to_use="$BFRAMES"
 
     # Adjust B-frames for fastdecode tuning to avoid conflicts
@@ -2054,14 +2306,67 @@ build_x265_params() {
 	    pix_fmt="yuv420p"
     fi
 
-    # Add color metadata
-    if [[ "$height" =~ ^[0-9]+$ ]] && [[ $height -le 576 ]]; then
-	    params="${params}:colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m:range=limited"
-    else
-	    params="${params}:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited"
+    # Color metadata is deliberately NOT set here for SDR. x265-params are
+    # applied after everything else, so hardcoding colorprim/transfer/matrix
+    # (as earlier versions did, by height) overrode the source's real tags —
+    # an HDR10 source encoded in software came out tagged BT.709, and 576-line
+    # PAL got smpte170m primaries over the bt470bg tag build_ffmpeg_command set.
+    # ffmpeg forwards the frame's color properties to libx265 on its own: the
+    # source tags, the colorspace filter's output tags after a conversion, or
+    # the explicit -color_* tags for untagged sources.
+    # (A forced bt709/bt601 conversion means the user wants SDR out.)
+    if [[ "$COLORSPACE" != "bt709" && "$COLORSPACE" != "bt601" ]] && is_hdr_source "$input"; then
+	    params="${params}$(build_x265_hdr_params "$input")"
     fi
 
     echo "${profile}|${pix_fmt}|${params}"
+}
+
+# x265 settings that carry HDR through a software encode: explicit color tags
+# from the source, and for PQ (HDR10) the static metadata — mastering display
+# and content light level — read from the stream's or first frame's side data.
+# HLG has no static metadata. Echoes a string beginning with ':' (or nothing).
+build_x265_hdr_params() {
+	local input="$1"
+	local prim trc mat params=""
+	prim=$(probe_value "$input" v:0 color_primaries)
+	trc=$(probe_value "$input" v:0 color_transfer)
+	mat=$(probe_value "$input" v:0 color_space)
+	[[ -n "$prim" && "$prim" != "unknown" ]] && params+=":colorprim=${prim}"
+	[[ -n "$trc" && "$trc" != "unknown" ]] && params+=":transfer=${trc}"
+	[[ -n "$mat" && "$mat" != "unknown" ]] && params+=":colormatrix=${mat}"
+
+	if [[ "$trc" == "smpte2084" ]]; then
+		params+=":hdr10=1:hdr10-opt=1:repeat-headers=1"
+		# Mastering display: chromaticities in units of 0.00002, luminance in
+		# 0.0001 cd/m², the encoding x265's master-display expects.
+		local md
+		md=$( { probe_raw "$input"
+			ffprobe -v quiet -select_streams V:0 -read_intervals '%+#1' -show_frames "$input" 2>/dev/null || true
+		} | awk -F= '
+		function val(x,   q, n) { n = split(x, q, "/"); if (n == 2 && q[2] + 0 != 0) return q[1] / q[2]; return x + 0 }
+		function c(k) { return int(val(m[k]) * 50000 + 0.5) }
+		function l(k) { return int(val(m[k]) * 10000 + 0.5) }
+		$1 ~ /^(red_x|red_y|green_x|green_y|blue_x|blue_y|white_point_x|white_point_y|min_luminance|max_luminance|max_content|max_average)$/ {
+			if (!($1 in m)) m[$1] = $2
+		}
+		END {
+			out = ""
+			if (("red_x" in m) && ("max_luminance" in m))
+				out = sprintf(":master-display=G(%d,%d)B(%d,%d)R(%d,%d)WP(%d,%d)L(%d,%d)",
+					c("green_x"), c("green_y"), c("blue_x"), c("blue_y"),
+					c("red_x"), c("red_y"), c("white_point_x"), c("white_point_y"),
+					l("max_luminance"), l("min_luminance"))
+			if ("max_content" in m)
+				out = out sprintf(":max-cll=%d,%d", m["max_content"], m["max_average"])
+			print out
+		}')
+		params+="$md"
+		if [[ -z "$md" ]]; then
+			echo -e "    ${YELLOW}HDR10 source carries no mastering-display / light-level metadata to pass on${RESET}" >&2
+		fi
+	fi
+	printf '%s' "$params"
 }
 
 # Build priority prefix for software encoding
@@ -2096,7 +2401,8 @@ build_priority_prefix() {
 # Detect bit depth from source
 detect_bit_depth() {
 	local input="$1"
-	local pix_fmt=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=pix_fmt -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null | head -1)
+	local pix_fmt
+	pix_fmt=$(probe_value "$input" v:0 pix_fmt)
 
     # 12-bit formats
     if [[ "$pix_fmt" =~ (yuv420p12|yuv422p12|yuv444p12|p012|p016) ]]; then
@@ -2112,6 +2418,28 @@ detect_bit_depth() {
 
     # Default to 8-bit
     echo "8"
+}
+
+# Bit depth the encode will actually use, after the upgrade/downgrade options.
+target_bit_depth() {
+	local depth
+	depth=$(detect_bit_depth "$1")
+	if [[ "$DOWNGRADE_12BIT_TO_10BIT" == "true" && "$depth" == "12" ]]; then
+		depth="10"
+	fi
+	if [[ "$UPGRADE_8BIT_TO_10BIT" == "true" && "$depth" == "8" ]]; then
+		depth="10"
+	fi
+	echo "$depth"
+}
+
+# HDR / wide-gamut source: PQ or HLG transfer, or BT.2020 primaries/matrix.
+is_hdr_source() {
+	local input="$1" trc prim space
+	trc=$(probe_value "$input" v:0 color_transfer)
+	prim=$(probe_value "$input" v:0 color_primaries)
+	space=$(probe_value "$input" v:0 color_space)
+	[[ "$trc" == "smpte2084" || "$trc" == "arib-std-b67" || "$prim" == "bt2020" || "$space" == "bt2020nc" || "$space" == "bt2020c" ]]
 }
 
 # Get VAAPI profile based on bit depth
@@ -2133,7 +2461,8 @@ get_vaapi_profile() {
 needs_audio_remux() {
 	local input="$1"
 	local track_idx="$2"
-	local audio_codec=$(ffprobe -v quiet -select_streams "a:${track_idx}" -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null | head -1 | tr -d '[:space:]')
+	local audio_codec
+	audio_codec=$(probe_value "$input" "a:${track_idx}" codec_name)
 	case "$audio_codec" in
 		pcm_bluray|pcm_dvd)
 			return 0 ;;
@@ -2144,11 +2473,8 @@ needs_audio_remux() {
 
 # Return the source codec name for a given audio track (used for display)
 get_audio_codec_name() {
-	local input="$1"
-	local track_idx="$2"
-	ffprobe -v quiet -select_streams "a:${track_idx}" -show_entries stream=codec_name \
-		-of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null | head -1 | tr -d '[:space:]'
-	}
+	probe_value "$1" "a:$2" codec_name
+}
 
 # Check whether an audio track is already in an efficient lossy format that we
 # should copy through rather than re-encode. Re-encoding an already-lossy codec
@@ -2169,10 +2495,6 @@ audio_track_is_passthrough() {
 	return 1
 }
 
-# Determine output codec for a subtitle track when muxing to MKV.
-# Returns "copy" for MKV-compatible codecs, a transcode target (e.g. "srt") for
-# formats that need conversion, or "drop" for codecs that cannot be meaningfully
-# converted (embedded closed captions, binary data streams, etc.).
 # Count the streams of a given type in an input.
 #
 # ffprobe reports a stream twice on MPEG-TS: once nested under the program that
@@ -2180,21 +2502,13 @@ audio_track_is_passthrough() {
 # therefore doubles the track count on ts/m2ts/vob sources, and the extra count
 # turns into map entries for streams that don't exist ("Stream map '0:a:1'
 # matches no streams"). Matroska has no program section, so MakeMKV output never
-# exposed this.
-#
-# -show_entries can't avoid it: it selects sections by name, and the nested
-# per-program section is also called "stream", so it always matches both. Nor is
-# the compact writer's parent prefix usable — it only emits the section chain
-# when it changes, so nested rows past the first are indistinguishable from
-# top-level ones. -show_streams enables the top-level section only, which makes
-# the [STREAM] markers an exact count.
+# exposed this. -show_entries can't avoid it (the nested section is also named
+# "stream"); -show_streams enables the top-level section only. The probe cache
+# is built from -show_streams, so every per-track lookup — counts, language and
+# title lists, dispositions — indexes the real streams.
 count_streams() {
-	local input="$1"
-	local stream_type="$2"
-
-	ffprobe -v quiet -select_streams "$stream_type" -show_streams \
-		"$input" 2>/dev/null | grep -c "^\[STREAM\]" || true
-	}
+	probe_count "$1" "$2"
+}
 
 # Select probe depth based on the input container.
 #
@@ -2211,9 +2525,6 @@ count_streams() {
 # probesize finds it, and nothing here needs it anyway (PGS is stream-copied, and
 # players read the geometry out of the composition segments at render time).
 #
-# So on a BD rip ffmpeg read the full 128 MB before every encode, chasing a
-# number it could not reach and would not have used. Hence the split.
-#
 # Note this does not silence "Could not find codec parameters ... unspecified
 # size" — that fires whenever a stream is still unresolved at the end of the
 # budget, so it appears at any setting, just sooner and cheaper now. ffmpeg's
@@ -2227,48 +2538,50 @@ get_probe_args() {
 	case "${ext,,}" in
 		# MPEG-PS/TS family — no global header, streams appear by scanning
 		mpg|mpeg|ts|m2ts|mts|m2t|tp|trp|vob|ps)
-		out_arr=(-analyzeduration "$FFMPEG_ANALYZEDURATION" -probesize "$FFMPEG_PROBESIZE") ;;
-			# Header containers — everything the pipeline reads is declared up front
-			*)
+			out_arr=(-analyzeduration "$FFMPEG_ANALYZEDURATION" -probesize "$FFMPEG_PROBESIZE") ;;
+		# Header containers — everything the pipeline reads is declared up front
+		*)
 			out_arr=(-analyzeduration "$FFMPEG_ANALYZEDURATION_HEADER" -probesize "$FFMPEG_PROBESIZE_HEADER") ;;
-		esac
-	}
+	esac
+}
 
-	get_subtitle_output_codec() {
-		local input="$1"
-		local track_index="$2"
-		local codec
-		codec=$(ffprobe -v quiet -select_streams "s:${track_index}" \
-			-show_entries stream=codec_name \
-			-of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null | head -1 | tr -d '[:space:]')
-					case "$codec" in
-						# MP4/ISOBMFF text subtitles — MKV does not support these; convert to SRT
-						mov_text|ttml)
-						echo "srt" ;;
-						# WebVTT — convert to SRT for broad player compatibility
-						webvtt)
-						echo "srt" ;;
-						# CEA-608/708 closed captions are embedded in the video stream and cannot
-						# be independently muxed as a subtitle stream — drop them
-						eia_608|eia_708|cea_608|cea_708)
-						echo "drop" ;;
-						# Binary data or unrecognized codec — not a real subtitle stream
-						bin_data|"")
-						echo "drop" ;;
-						# All other codecs (ass, srt, hdmv_pgs_subtitle, dvd_subtitle,
-						# dvb_subtitle, etc.) are MKV-compatible
-						*)
-						echo "copy" ;;
-				esac
-			}
+# Determine output codec for a subtitle track when muxing to MKV.
+# Echoes "copy" for codecs MKV carries, "srt" for text formats ffmpeg can
+# decode but MKV can't hold, or "drop".
+#
+# Deliberately a list of KNOWN-GOOD codecs rather than a list of known-bad
+# ones: an unknown codec falling through to "copy" makes the matroska muxer
+# reject the whole encode (dvb_teletext from DVB recordings, BD TextST, ARIB
+# captions). Dropping one subtitle track beats losing the episode.
+get_subtitle_output_codec() {
+	local input="$1"
+	local track_index="$2"
+	local codec
+	codec=$(probe_value "$input" "s:${track_index}" codec_name)
+	case "$codec" in
+		# Native to Matroska
+		subrip|srt|ass|ssa|hdmv_pgs_subtitle|dvd_subtitle|dvb_subtitle)
+			echo "copy" ;;
+		# Text formats ffmpeg decodes but MKV doesn't carry (or that players
+		# handle poorly) — convert losslessly enough to SRT
+		mov_text|webvtt|text)
+			echo "srt" ;;
+		# Everything else: closed captions embedded in the video (eia_608/708),
+		# teletext, TTML (ffmpeg has no TTML decoder, so the old ttml→srt
+		# mapping could only fail), BD TextST, ARIB, bin_data, unknown
+		*)
+			echo "drop" ;;
+	esac
+}
 
 # Get duration of a video file in seconds
 get_video_duration() {
 	local input="$1"
-	local duration=$(ffprobe -v quiet -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null)
+	local duration
+	duration=$(get_duration "$input")
 
 	# Handle empty or invalid durations
-	if [[ -z "$duration" ]] || [[ "$duration" == "N/A" ]]; then
+	if ! [[ "$duration" =~ ^[0-9]+\.?[0-9]*$ ]]; then
 		echo "0"
 		return
 	fi
@@ -2295,6 +2608,35 @@ find_bd_m2ts_files() {
 			fi
 		done < <(find "$stream_dir" -maxdepth 1 -type f -iname "*.m2ts" -print0 2>/dev/null | sort -z)
 	done < <(find "$search_path" -type d -iname "STREAM" -path "*/BDMV/STREAM" -print0 2>/dev/null | sort -z)
+}
+
+# Longest of the given files by duration (unreadable files are skipped).
+pick_longest_file() {
+	local best="" best_d=0 f d
+	for f in "$@"; do
+		d=$(get_video_duration "$f")
+		if [[ "$d" =~ ^[0-9]+$ && $d -gt $best_d ]]; then
+			best_d=$d; best="$f"
+		fi
+	done
+	printf '%s' "$best"
+}
+
+# Does a Blu-ray's title list look like one feature plus extras, rather than a
+# disc of episodes? A feature dominates: at least an hour, and at least twice
+# the next-longest title. A TV disc's episodes are all of similar length.
+bd_looks_like_movie() {
+	local f d first=0 second=0
+	for f in "$@"; do
+		d=$(get_video_duration "$f")
+		[[ "$d" =~ ^[0-9]+$ ]] || continue
+		if [[ $d -gt $first ]]; then
+			second=$first; first=$d
+		elif [[ $d -gt $second ]]; then
+			second=$d
+		fi
+	done
+	[[ $first -ge 3600 && $first -ge $((second * 2)) ]]
 }
 
 # Determine color space conversion strategy for hardware encoding
@@ -2332,13 +2674,14 @@ get_colorspace_conversion() {
 	fi
 
 	# Get color metadata
-	local color_space=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=color_space -of csv=p=0 "$source_file" 2>/dev/null | head -1 | tr -d ',' | xargs)
-	local color_transfer=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=color_transfer -of csv=p=0 "$source_file" 2>/dev/null | head -1 | tr -d ',' | xargs)
-	local color_primaries=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=color_primaries -of csv=p=0 "$source_file" 2>/dev/null | head -1 | tr -d ',' | xargs)
+	local color_space color_transfer color_primaries side_data
+	color_space=$(probe_value "$source_file" v:0 color_space)
+	color_transfer=$(probe_value "$source_file" v:0 color_transfer)
+	color_primaries=$(probe_value "$source_file" v:0 color_primaries)
+	side_data=$(probe_value "$source_file" v:0 side_data_type)
 
 	# Check for Dolby Vision - cannot be preserved during transcoding
-	local has_dolby_vision=$(ffprobe -v quiet -select_streams v:0 -show_entries stream_side_data=side_data_type -of csv=p=0 "$source_file" 2>/dev/null | grep -i "DOVI configuration record" || true)
-	if [[ -n "$has_dolby_vision" && "$quiet" != "quiet" ]]; then
+	if [[ "${side_data,,}" == *"dovi configuration record"* && "$quiet" != "quiet" ]]; then
 		echo -e "${YELLOW}    WARNING: Dolby Vision detected - will be stripped during transcoding${RESET}" >&2
 		echo -e "${YELLOW}    Only HDR10 base layer will be preserved (colors may appear washed out)${RESET}" >&2
 		echo -e "${YELLOW}    Consider keeping the original file for Dolby Vision playback${RESET}" >&2
@@ -2424,7 +2767,8 @@ get_colorspace_conversion() {
 }
 
 # Determine optimal encoder based on video characteristics
-# Returns "libx265" for software or "hevc_vaapi" for hardware encoding
+# Returns "libx265" for software or "hevc_vaapi" for hardware encoding.
+# Needs load_vainfo to have run in the parent shell.
 should_use_software_encoder() {
 	local source_file="$1"
 
@@ -2434,35 +2778,28 @@ should_use_software_encoder() {
 		return
 	fi
 
-	# Get video properties
-	local bit_depth=$(detect_bit_depth "$source_file")
-	local pix_fmt=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=pix_fmt -of csv=p=0 "$source_file" 2>/dev/null | head -1 | tr -d ',')
-	local source_codec=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$source_file" 2>/dev/null | head -1 | tr -d ',')
+	local bit_depth source_codec profile
+	bit_depth=$(target_bit_depth "$source_file")
+	source_codec=$(probe_value "$source_file" v:0 codec_name)
 
-	# ─── HARD BLOCKERS: Will definitely produce artifacts ───
+	# ─── HARD BLOCKERS: the hardware can't encode this ───
 
-	# 12-bit encoding when VAAPI doesn't support it
-	# Very few GPUs support 12-bit HEVC encoding
-	if [[ "$bit_depth" == "12" ]]; then
-		if ! vainfo 2>/dev/null | grep -q "VAProfileHEVCMain12"; then
-			echo "libx265"
-			return
-		fi
+	# The GPU needs an HEVC *encode* entrypoint for the bit depth we will
+	# actually encode at (after the 8→10 upgrade / 12→10 downgrade). Matching
+	# the profile name alone isn't enough: vainfo also lists decode-only
+	# profiles, and a GPU that decodes Main10 but can't encode it (Polaris, for
+	# instance) would pass and then fail on every upgraded file.
+	case "$bit_depth" in
+		12) profile="Main12" ;;
+		10) profile="Main10" ;;
+		*)  profile="Main" ;;
+	esac
+	if [[ -z "$VAINFO_OUTPUT" ]]; then
+		# No vainfo (or no answer from the device): nothing to verify against.
+		echo "libx265"
+		return
 	fi
-
-	# 10-bit encoding when VAAPI doesn't support it
-	# This includes both: native 10-bit sources AND upgraded 8-bit sources
-	# Check if hardware supports 10-bit HEVC (most modern Intel/AMD do)
-	if [[ "$bit_depth" == "10" || "$UPGRADE_8BIT_TO_10BIT" == "true" ]]; then
-		if ! vainfo 2>/dev/null | grep -q "VAProfileHEVCMain10"; then
-			echo "libx265"
-			return
-		fi
-	fi
-
-	# Pixel formats that VAAPI doesn't support properly
-	# VAAPI primarily works with yuv420p; other formats cause artifacts or fail
-	if [[ "$pix_fmt" =~ ^(yuv422p|yuv411p|yuv440p|yuyv422|yuv444p)$ ]]; then
+	if [[ "$(vaapi_encode_entrypoint "$profile")" == "none" ]]; then
 		echo "libx265"
 		return
 	fi
@@ -2475,16 +2812,19 @@ should_use_software_encoder() {
 
 	# ─── Everything below the hard blockers encodes in hardware ───
 	#
-	# Earlier versions also routed SD BT.601 (tagged smpte170m or untagged) and
-	# interlaced content to software. Both rationales have since dissolved:
+	# Earlier versions also routed SD BT.601 (tagged smpte170m or untagged),
+	# interlaced content, and 4:2:2/4:4:4 sources to software. None of those
+	# rationales hold:
 	#   • Color: the "VAAPI mangles BT.601" artifacts were really matrix
 	#     mistagging — the bitstream signaling BT.709 on SD so players applied
 	#     the wrong matrix. build_ffmpeg_command now tags the output BT.601
 	#     explicitly, so the encoder isn't guessing and the colors are correct.
 	#   • Interlacing: the VAAPI path deinterlaces/inverse-telecines on the CPU
 	#     (bwdif/nnedi/fieldmatch) before hwupload, so it uses the exact same
-	#     field processing software encoding would — there's no quality argument
-	#     left for the detour.
+	#     field processing software encoding would.
+	#   • Chroma: the filter chain ends in format=nv12/p010le before hwupload,
+	#     so the GPU only ever sees 4:2:0. (The old check also only matched the
+	#     8-bit names, so yuv422p10le went to hardware anyway.)
 	#
 	# Hardware HEVC is several times faster at a fraction of the power (SD runs
 	# into the thousands of fps), and libx265's marginally smaller file at equal
@@ -2499,7 +2839,8 @@ get_audio_bitrate() {
 	local track_index="$2"
 
     # Get channel count for this audio track
-    local channels=$(ffprobe -v quiet -select_streams a:$track_index -show_entries stream=channels -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null)
+    local channels
+    channels=$(probe_value "$input" "a:$track_index" channels)
 
     # Default to stereo if detection fails
     if [[ -z "$channels" ]] || ! [[ "$channels" =~ ^[0-9]+$ ]]; then
@@ -2519,18 +2860,55 @@ get_audio_bitrate() {
     fi
 }
 
+# Encoder options for re-encoding one audio track (input a:$2 → output a:$3).
+#
+# AUDIO_PROFILE=auto chooses per track by bitrate per channel. HE-AAC's SBR
+# synthesizes the top octave from a parametric description, which is a large
+# win at low rates per channel and a loss once there are enough bits to code
+# that band properly — at the stereo and mono defaults (64 and 96 kbps per
+# channel) AAC-LC is the transparent choice. The surround defaults (32 kbps
+# per channel) are where HE-AAC belongs. Profiles other than LC exist only in
+# libfdk_aac, so with any other AAC encoder auto passes no profile at all.
+get_audio_encode_opts() {
+	local input="$1" in_idx="$2" out_idx="$3"
+	local bitrate channels profile kbps
+	bitrate=$(get_audio_bitrate "$input" "$in_idx")
+	channels=$(probe_value "$input" "a:$in_idx" channels)
+	[[ "$channels" =~ ^[0-9]+$ && "$channels" -gt 0 ]] || channels=2
+
+	profile="$AUDIO_PROFILE"
+	if [[ "$profile" == "auto" ]]; then
+		profile=""
+		if [[ "$AUDIO_CODEC" == "libfdk_aac" ]]; then
+			kbps="${bitrate%[kK]}"
+			if [[ "$kbps" =~ ^[0-9]+$ ]] && (( kbps / channels <= AUDIO_HE_MAX_KBPS_PER_CHANNEL )); then
+				profile="aac_he"
+			else
+				profile="aac_low"
+			fi
+		fi
+	fi
+
+	local opts="-c:a:${out_idx} ${AUDIO_CODEC}"
+	[[ -n "$profile" ]] && opts+=" -profile:a:${out_idx} ${profile}"
+	echo "${opts} -b:a:${out_idx} ${bitrate}"
+}
+
 # Get audio track info and determine default audio track
 get_audio_track_info() {
 	local input="$1"
 	local prefer_lang="$2"  # Language to prefer (empty = use first track)
 
-    # Get all audio tracks with their language
-    local audio_info=$(ffprobe -v quiet -select_streams a -show_entries stream_tags=language -of csv=p=0 "$input" 2>/dev/null)
+    # Get all audio tracks with their language, one line per real stream (an
+    # empty line for an untagged one) — see count_streams for why this can't be
+    # a -show_entries query on TS sources.
+    local audio_info
+    audio_info=$(probe_list "$input" a TAG:language)
 
     local default_index=0
     local track_index=0
 
-    while IFS=',' read -r lang; do
+    while IFS= read -r lang; do
 	    # If we have a preferred language and this track matches, use it
 	    if [[ -n "$prefer_lang" && "$lang" == "$prefer_lang" ]]; then
 		    default_index=$track_index
@@ -2541,7 +2919,8 @@ get_audio_track_info() {
     done <<< "$audio_info"
 
     # No match found, return first track with its language
-    local first_lang=$(echo "$audio_info" | head -1)
+    local first_lang
+    first_lang=$(head -1 <<<"$audio_info")
     echo "0|${first_lang:-und}"
 }
 
@@ -2560,9 +2939,10 @@ should_include_audio_track() {
     # an empty string here (not "und"); DVD/VOB, MPEG-PS/TS, and AVI sources are
     # routinely untagged, so treat empty as 'und' — otherwise every untagged
     # secondary track would fail the language filter and be dropped.
-    local lang=$(ffprobe -v quiet -select_streams a:$track_index -show_entries stream_tags=language -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null)
+    local lang title
+    lang=$(probe_value "$input" "a:$track_index" TAG:language)
     lang="${lang:-und}"
-    local title=$(ffprobe -v quiet -select_streams a:$track_index -show_entries stream_tags=title -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null)
+    title=$(probe_value "$input" "a:$track_index" TAG:title)
 
     # Always include if it's a commentary track (check title for "commentary" case-insensitive)
     if [[ -n "$title" ]] && [[ "$title" =~ [Cc]ommentary ]]; then
@@ -2605,7 +2985,8 @@ should_include_subtitle_track() {
     # Get track language. As with audio, an untagged subtitle stream yields an
     # empty string (common on DVD/VOB rips); treat it as 'und' so it isn't
     # silently discarded by the language filter.
-    local lang=$(ffprobe -v quiet -select_streams s:$track_index -show_entries stream_tags=language -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null)
+    local lang
+    lang=$(probe_value "$input" "s:$track_index" TAG:language)
     lang="${lang:-und}"
 
     # Build list of allowed languages from LANGUAGE setting (can be comma-separated).
@@ -2636,15 +3017,13 @@ get_subtitle_cue_count() {
 	local sub_idx="$2"
 	local count
 	# Statistics tag (may be plain or language-suffixed, e.g. NUMBER_OF_FRAMES-eng)
-	count=$(ffprobe -v quiet -select_streams "s:${sub_idx}" -show_entries stream_tags \
-		-of default=noprint_wrappers=1 "$input" 2>/dev/null \
-		| grep -iE 'NUMBER_OF_FRAMES' | head -1 | sed 's/.*=//' | tr -dc '0-9')
-		if [[ -n "$count" ]]; then echo "$count"; return; fi
-		# Container-provided frame count, when present (often N/A for subtitles)
-		count=$(ffprobe -v quiet -select_streams "s:${sub_idx}" -show_entries stream=nb_frames \
-			-of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null | tr -dc '0-9')
-					[[ -n "$count" ]] && echo "$count"
-				}
+	count=$(probe_value "$input" "s:${sub_idx}" 'TAG:NUMBER_OF_FRAMES*' | tr -dc '0-9')
+	if [[ -n "$count" ]]; then echo "$count"; return; fi
+	# Container-provided frame count, when present (often N/A for subtitles)
+	count=$(probe_value "$input" "s:${sub_idx}" nb_frames | tr -dc '0-9')
+	if [[ -n "$count" ]]; then echo "$count"; fi
+	return 0
+}
 
 # Estimate subtitle cue density (cues per minute) for a track. Strategy:
 #   1. Read the cue count from container metadata (instant, no demux) — this
@@ -2660,10 +3039,9 @@ subtitle_cues_per_min() {
 	local sub_idx="$2"
 
 	local duration
-	duration=$(ffprobe -v quiet -show_entries format=duration \
-		-of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null | tr -d '[:space:]')
-			[[ "$duration" =~ ^[0-9]+\.?[0-9]*$ ]] || return
-			(( $(echo "$duration > 0" | bc -l 2>/dev/null || echo 0) )) || return
+	duration=$(get_duration "$input")
+	[[ "$duration" =~ ^[0-9]+\.?[0-9]*$ ]] || return 0
+	(( $(echo "$duration > 0" | bc -l 2>/dev/null || echo 0) )) || return 0
 
 	# 1. Instant: cue count from metadata.
 	local count
@@ -2685,9 +3063,9 @@ subtitle_cues_per_min() {
 	fi
 	local events
 	events=$(ffprobe -v quiet -select_streams "s:${sub_idx}" -show_entries packet=pts \
-		-of csv=p=0 "$input" 2>/dev/null | grep -c .)
-			echo "$(echo "scale=4; ($events * 60) / $duration" | bc -l 2>/dev/null)"
-		}
+		-of csv=p=0 "$input" 2>/dev/null | grep -c . || true)
+	echo "scale=4; ($events * 60) / $duration" | bc -l 2>/dev/null
+}
 
 # Classify a subtitle track as "forced" (signs/songs/foreign-dialogue only) or
 # "full" (complete dialogue). Strategy, cheapest-first:
@@ -2703,23 +3081,19 @@ classify_subtitle_track() {
 
 	# 1. Disposition flag
 	local forced_flag
-	forced_flag=$(ffprobe -v quiet -select_streams "s:${sub_idx}" \
-		-show_entries stream_disposition=forced \
-		-of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null | head -1 | tr -d '[:space:]')
-			if [[ "$forced_flag" == "1" ]]; then
-				echo "forced"
-				return
-			fi
+	forced_flag=$(probe_value "$input" "s:${sub_idx}" DISPOSITION:forced)
+	if [[ "$forced_flag" == "1" ]]; then
+		echo "forced"
+		return
+	fi
 
 	# 2. Title tag
 	local title
-	title=$(ffprobe -v quiet -select_streams "s:${sub_idx}" \
-		-show_entries stream_tags=title \
-		-of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null | head -1)
-			if [[ "$title" =~ [Ff]orced|[Ss]igns|[Ss]ongs ]]; then
-				echo "forced"
-				return
-			fi
+	title=$(probe_value "$input" "s:${sub_idx}" TAG:title)
+	if [[ "$title" =~ [Ff]orced|[Ss]igns|[Ss]ongs ]]; then
+		echo "forced"
+		return
+	fi
 
 	# 3. Cue-density fallback (opt-in; metadata flag and title were inconclusive).
 	#    Cheap when the file carries cue-count metadata; see subtitle_cues_per_min.
@@ -2754,8 +3128,10 @@ select_default_subtitle() {
 	local audio_lang="$2"      # Language of the default audio track
 	local native_langs="$3"    # Viewer's language(s), comma-separated (e.g. "eng" or "eng,spa")
 
+	# One line per real subtitle stream (see count_streams); a zero-stream file
+	# yields no lines, so the walk below never classifies a phantom index.
 	local sub_info
-	sub_info=$(ffprobe -v quiet -select_streams s -show_entries stream_tags=language -of csv=p=0 "$input" 2>/dev/null)
+	sub_info=$(probe_list "$input" s TAG:language)
 
 	IFS=',' read -ra NATIVE_LANGS <<< "$native_langs"
 
@@ -2775,7 +3151,7 @@ select_default_subtitle() {
 	local track_index=0
 	local first_forced=-1
 	local first_full=-1
-	while IFS=',' read -r lang; do
+	while IFS= read -r lang; do
 		local match=false
 		for native in "${NATIVE_LANGS[@]}"; do
 			native=$(echo "$native" | xargs)
@@ -2794,7 +3170,7 @@ select_default_subtitle() {
 			fi
 		fi
 		track_index=$((track_index + 1))
-	done <<< "$sub_info"
+	done < <(printf '%s' "${sub_info:+$sub_info$'\n'}")
 
 	if [[ "$audio_is_native" == "true" ]]; then
 		# Native audio: only a forced/signs track is wanted, and only if enabled
@@ -2821,7 +3197,8 @@ should_split_by_chapters() {
 	local content_type="$2"
 
 	# Chapter count is the cheap pre-check
-	local chapter_count=$(ffprobe -v quiet -show_chapters "$input" 2>/dev/null | grep -c "^\[CHAPTER\]" || true)
+	local chapter_count
+	chapter_count=$(get_chapter_count "$input")
 	[[ $chapter_count -gt 1 ]] || { echo "false"; return; }
 
 	# A file is only split when its chapters actually mark episode boundaries.
@@ -2848,14 +3225,6 @@ should_split_by_chapters() {
 	echo "false"
 }
 
-# Get chapter times for splitting
-get_chapter_times() {
-	local input="$1"
-
-    # Extract only chapter start times using a more reliable method
-    ffprobe -v quiet -show_chapters "$input" 2>/dev/null | grep "start_time=" | cut -d'=' -f2
-}
-
 # Numeric check for the non-negative values bc produces here. Also accepts bc's
 # leading-zero-less output for values in (0,1) — bc prints "0.24" as ".24",
 # which a leading-digit-anchored regex wrongly rejects. Rejects negatives and
@@ -2875,11 +3244,13 @@ is_numeric() { [[ "$1" =~ ^[0-9]*\.?[0-9]+$ ]]; }
 detect_chapters_per_episode() {
 	local input="$1"
 
-	local chapter_times=($(get_chapter_times "$input"))
+	local -a chapter_times=()
+	readarray -t chapter_times < <(get_chapter_times "$input")
 	local chapter_count=${#chapter_times[@]}
 	[[ $chapter_count -eq 0 ]] && { echo "0"; return; }
 
-	local total_duration=$(ffprobe -v quiet -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$input" 2>/dev/null)
+	local total_duration
+	total_duration=$(get_duration "$input")
 	total_duration=${total_duration//,/}
 	is_numeric "$total_duration" || { echo "0"; return; }
 
@@ -2959,6 +3330,18 @@ infer_type() {
 	    return
     fi
 
+    # "Season N" / "Series N" or bare "Disc N" subdirectories (the
+    # Season 1/Disc 1/ layout, or a season folder's own discs)
+    local d b
+    for d in "$source"/*/; do
+	    [[ -d "$d" ]] || continue
+	    b=$(basename "$d")
+	    if [[ "$(season_from_path "$b")" != "UNKNOWN" ]] || is_bare_disc_dir "$b"; then
+		    echo "series"
+		    return
+	    fi
+    done
+
     # Check if directory contains multiple video files
     local video_count=$(count_video_files "$source")
     if [[ $video_count -gt 1 ]]; then
@@ -2982,6 +3365,30 @@ season_from_path() {
 	# Bare zero-padded S## token
 	if [[ "$s" =~ [Ss]([0-9]{2}) ]]; then echo "$((10#${BASH_REMATCH[1]}))"; return; fi
 	echo "UNKNOWN"
+}
+
+# Disc number from a path component: S01D02, Show_D3, "Disc 2", "Disk 02".
+# The D must not follow a letter, so "Breaking Bad 2" isn't read as disc 2.
+# Echoes the number, or 0 when there is none.
+disc_from_path() {
+	local s="$1"
+	if [[ "$s" =~ (^|[^[:alpha:]])[Dd]([Ii][Ss][CcKk])?[[:space:]._-]*([0-9]+) ]]; then
+		echo "$((10#${BASH_REMATCH[3]}))"
+	else
+		echo "0"
+	fi
+}
+
+# A directory that is nothing but a disc label: "Disc 1", "Disk 02", "D3".
+is_bare_disc_dir() {
+	[[ "$1" =~ ^[Dd]([Ii][Ss][CcKk])?[[:space:]._-]*[0-9]+$ ]]
+}
+
+# Does a directory directly contain any input video file?
+dir_has_video() {
+	local -a _dhv=()
+	find_video_files "$1" _dhv
+	[[ ${#_dhv[@]} -gt 0 ]]
 }
 
 # Get all seasons present under a source directory. Unions three signals so that
@@ -3089,6 +3496,13 @@ get_effective_season() {
 	[[ "$s" != "UNKNOWN" ]] && { echo "$s"; return; }
 	s=$(season_from_path "$(basename "$container")")
 	[[ "$s" != "UNKNOWN" ]] && { echo "$s"; return; }
+	# A bare disc folder inside a season folder (Season 2/Disc 1/): the season
+	# is one level up. Only below the source root, so a season-looking name
+	# above the directory the user pointed at can't leak in.
+	if [[ "${container%/}" != "${SOURCE_DIR%/}" ]] && is_bare_disc_dir "$(basename "$container")"; then
+		s=$(season_from_path "$(basename "$(dirname "$container")")")
+		[[ "$s" != "UNKNOWN" ]] && { echo "$s"; return; }
+	fi
 	if [[ "$allow_ctx_fallback" == "true" ]]; then
 		echo "$ctx_season"
 	else
@@ -3109,8 +3523,20 @@ sanitize_filename() {
 	s="${s//$'\n'/ }"        # newline → space
 	s="${s//$'\t'/ }"        # tab → space
 	s=$(printf '%s' "$s" | tr -d '[:cntrl:]')  # remove any remaining control chars
+	# Characters Windows/SMB clients can't store. Over Samba they otherwise
+	# come back as mangled 8.3-style names. "Title: Subtitle" reads best as
+	# "Title - Subtitle", the usual media-library convention.
+	if [[ "$SAFE_FILENAMES" == "true" ]]; then
+		s="${s//: / - }"
+		s="${s//:/-}"
+		local ch
+		for ch in '?' '*' '"' '<' '>' '|' '\'; do
+			s="${s//"$ch"/}"
+		done
+	fi
 	s="${s#"${s%%[![:space:]]*}"}"   # ltrim
 	s="${s%"${s##*[![:space:]]}"}"   # rtrim
+	[[ "$SAFE_FILENAMES" == "true" ]] && s="${s%.}"   # Windows drops a trailing dot
 	s="${s#[-.]}"            # strip a single leading dash or dot
 	# Guard against an empty or dot-only result
 	[[ -z "$s" || "$s" == "." || "$s" == ".." ]] && s="Untitled"
@@ -3125,8 +3551,9 @@ extract_name() {
     # For movie mode with a file, try metadata title first, then filename
     if [[ "$type" == "movie" && -f "$source" ]]; then
 	    # Try to get title from metadata
-	    local metadata_title=$(ffprobe -v quiet -show_entries format_tags=title -of default=noprint_wrappers=1:nokey=1 "$source" 2>/dev/null)
-	    if [[ -n "$metadata_title" && "$metadata_title" != "N/A" ]]; then
+	    local metadata_title
+	    metadata_title=$(probe_value "$source" format TAG:title)
+	    if [[ -n "$metadata_title" ]]; then
 		    echo "$metadata_title"
 		    return
 	    fi
@@ -3173,6 +3600,16 @@ extract_name() {
     dirname=$(echo "$dirname" | sed -E 's/[[:space:]]*[Dd]isc[[:space:]]*[0-9]+//g')
     dirname=$(echo "$dirname" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 
+    # A season or disc folder named only for its number ("Season 2", "Disc 1")
+    # cleans to nothing — the show's name is the folder above it.
+    if [[ ( -z "$dirname" || "$dirname" == "." ) && -d "$source" ]]; then
+	    local up
+	    up=$(dirname "$source")
+	    is_bare_disc_dir "$(basename "$up")" && up=$(dirname "$up")
+	    dirname=$(basename "$up")
+	    dirname=$(echo "$dirname" | sed -E 's/[[:space:]]*[Ss]eason[[:space:]]*[0-9]+//g; s/^[[:space:]]*//; s/[[:space:]]*$//')
+    fi
+
     if [[ -z "$dirname" || "$dirname" == "." ]]; then
 	    dirname="Unknown"
     fi
@@ -3214,8 +3651,9 @@ normalize_source() {
 	    SOURCE_DIR="$source"
 
 	    # Check if this is a BD dump by looking for BDMV/STREAM directories
+	    # Captured rather than piped into grep -q (SIGPIPE under pipefail).
 	    local has_bd_structure=false
-	    if find "$source" -type d -iname "STREAM" -path "*/BDMV/STREAM" -print -quit 2>/dev/null | grep -q .; then
+	    if [[ -n "$(find "$source" -type d -iname "STREAM" -path "*/BDMV/STREAM" -print -quit 2>/dev/null)" ]]; then
 		    has_bd_structure=true
 	    fi
 
@@ -3230,6 +3668,7 @@ normalize_source() {
 		    fi
 
 		    echo -e "${CYAN}Found ${#SOURCE_FILES[@]} m2ts file(s) meeting duration criteria${RESET}"
+		    BD_SOURCE="true"
 	    fi
 
 	    return 0
@@ -3257,6 +3696,8 @@ normalize_source() {
 }
 
 # Build ffmpeg command (refactored to eliminate duplication)
+# Must run in the parent shell (not inside $()): it fills FFMPEG_CMD,
+# FFMPEG_ENCODER and the probe/analysis caches.
 build_ffmpeg_command() {
 	local source_file="$1"
 	local output_file="$2"
@@ -3267,318 +3708,612 @@ build_ffmpeg_command() {
 	# means compute it ourselves (movie path, dry-run).
 	local precomputed_sub_spec="${4:-}"
 
-    # Video analysis (bit depth, encoder choice, filter chain) is only needed
-    # when we're actually re-encoding. Copy-only mode keeps the source video
-    # stream verbatim, so we skip all of this — including the crop/interlace
-    # detection passes inside build_vf, which would otherwise spawn ffmpeg.
-    local bit_depth="" height="" actual_codec="" encoder_type="" vf=""
-    if [[ "$COPY_ONLY" != "true" ]]; then
-	    # Detect bit depth and height
-	    bit_depth=$(detect_bit_depth "$source_file")
-	    height=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=height -of csv=p=0 "$source_file" 2>/dev/null | head -1 || true)
-	    height=${height//,/}
+	probe_cache_load "$source_file"
+	FFMPEG_PASS1_CMD=()
+	TWO_PASS_VFR_FIX=""
 
-	    # Adjust bit depth based on user preferences
-	    if [[ "$DOWNGRADE_12BIT_TO_10BIT" == "true" && "$bit_depth" == "12" ]]; then
-		    bit_depth="10"
-	    fi
-	    if [[ "$UPGRADE_8BIT_TO_10BIT" == "true" && "$bit_depth" == "8" ]]; then
-		    bit_depth="10"
-	    fi
+	# Video analysis (bit depth, encoder choice, filter chain) is only needed
+	# when we're actually re-encoding. Copy-only mode keeps the source video
+	# stream verbatim, so we skip all of this — including the crop/interlace
+	# detection passes, which would otherwise spawn ffmpeg.
+	local bit_depth="" height="" actual_codec="" encoder_type="" vf=""
+	FFMPEG_ENCODER="copy"
+	if [[ "$COPY_ONLY" != "true" ]]; then
+		height=$(probe_value "$source_file" v:0 height)
+		bit_depth=$(target_bit_depth "$source_file")
 
-	    # Determine encoder
-	    if [[ "$VIDEO_CODEC" == "auto" ]]; then
-		    actual_codec=$(should_use_software_encoder "$source_file")
-		    if [[ "$actual_codec" == "libx265" ]]; then
-			    encoder_type="software"
-		    else
-			    encoder_type="vaapi"
-		    fi
-	    else
-		    actual_codec="$VIDEO_CODEC"
-		    if [[ "$actual_codec" == "hevc_vaapi" ]]; then
-			    encoder_type="vaapi"
-		    else
-			    encoder_type="software"
-		    fi
-	    fi
+		# Determine encoder. A software retry overrides everything, including
+		# an explicit VIDEO_CODEC=hevc_vaapi — otherwise the retry would rebuild
+		# the same hardware command and fail the same way.
+		if [[ "$SOFTWARE_RETRY" == "true" ]]; then
+			actual_codec="libx265"
+		elif [[ "$VIDEO_CODEC" == "auto" ]]; then
+			actual_codec=$(should_use_software_encoder "$source_file")
+		else
+			actual_codec="$VIDEO_CODEC"
+		fi
+		if [[ "$actual_codec" == "hevc_vaapi" ]]; then
+			encoder_type="vaapi"
+		else
+			encoder_type="software"
+		fi
+		FFMPEG_ENCODER="$actual_codec"
 
-	    # Build filter chain
-	    vf=$(build_vf "$source_file" "$encoder_type" "$bit_depth")
-    fi
+		# Analysis is encoder-independent and expensive, so it runs once per
+		# source file: chapter-split episodes of one disc file, and a software
+		# retry, reuse it.
+		if [[ -z "${ANALYSIS_CACHE[$source_file]+x}" ]]; then
+			ANALYSIS_CACHE[$source_file]=$(analyze_video "$source_file")
+		else
+			echo "  Reusing video analysis of $(basename "$source_file")" >&2
+		fi
 
-    # Count audio tracks
-    local num_audio=$(count_streams "$source_file" a)
-
-    # Determine preferred audio track
-    local preferred_audio_lang=""
-    if [[ "$PREFER_ORIGINAL" == "true" && -n "$ORIGINAL_LANGUAGE" ]]; then
-	    preferred_audio_lang="$ORIGINAL_LANGUAGE"
-    fi
-
-    local default_audio_idx default_audio_lang
-    IFS='|' read -r default_audio_idx default_audio_lang <<< "$(get_audio_track_info "$source_file" "$preferred_audio_lang")"
-
-    # Build audio options
-    local audio_opts=""
-
-    # Check whether the default audio track uses a container-specific PCM format
-    # (pcm_bluray, pcm_dvd) that cannot be safely copied to a standard muxer.
-    local has_pcm_bluray=false
-    if [[ $num_audio -gt 0 ]] && needs_audio_remux "$source_file" "$default_audio_idx"; then
-	    has_pcm_bluray=true
-    fi
-
-    # Map the preferred audio track first. A file may legitimately have no audio
-    # (silent films, or audio stripped in a prior edit); in that case we map no
-    # audio at all rather than emitting a -map for a stream that doesn't exist,
-    # which would make ffmpeg abort.
-    if [[ $num_audio -eq 0 ]]; then
-	    echo -e "${YELLOW}    No audio tracks found; output will have no audio${RESET}" >&2
-    elif [[ "$has_pcm_bluray" == "true" ]]; then
-	    # pcm_bluray must be converted - use FLAC for lossless preservation
-	    audio_opts="-map 0:a:$default_audio_idx -c:a:0 flac"
-    elif [[ "$COPY_ONLY" == "true" || "$AUDIO_COPY_FIRST" == "true" ]]; then
-	    audio_opts="-map 0:a:$default_audio_idx -c:a:0 copy"
-    else
-	    local bitrate=$(get_audio_bitrate "$source_file" $default_audio_idx)
-	    audio_opts="-map 0:a:$default_audio_idx -c:a:0 $AUDIO_CODEC -profile:a:0 $AUDIO_PROFILE -b:a:0 $bitrate"
-    fi
-
-    # Map remaining audio tracks. track_idx doubles as the running count of
-    # output audio tracks; it starts at 1 because the preferred track above is
-    # output audio 0.
-    local track_idx=1
-    if [[ $num_audio -gt 1 ]]; then
-	    for ((i=0; i<num_audio; i=i+1)); do
-		    if [[ $i -eq $default_audio_idx ]]; then
-			    continue
-		    fi
-
-	    # Check if we should include this track
-	    if [[ "$(should_include_audio_track "$source_file" $i)" != "true" ]]; then
-		    continue
-	    fi
-
-	    # Tracks already in an efficient lossy format (Opus, AAC, ...) are
-	    # copied as-is: re-encoding them to HE-AAC only compounds generational
-	    # loss for negligible space savings. Everything else is encoded to
-	    # HE-AAC at a channel-appropriate bitrate. In copy-only mode every track
-	    # is copied (FLAC only where a stream can't be muxed verbatim).
-	    if [[ "$COPY_ONLY" == "true" ]]; then
-		    if needs_audio_remux "$source_file" "$i"; then
-			    audio_opts="$audio_opts -map 0:a:$i -c:a:$track_idx flac"
-		    else
-			    audio_opts="$audio_opts -map 0:a:$i -c:a:$track_idx copy"
-		    fi
-	    elif audio_track_is_passthrough "$source_file" $i; then
-		    audio_opts="$audio_opts -map 0:a:$i -c:a:$track_idx copy"
-	    else
-		    local bitrate=$(get_audio_bitrate "$source_file" $i)
-		    audio_opts="$audio_opts -map 0:a:$i -c:a:$track_idx $AUDIO_CODEC -profile:a:$track_idx $AUDIO_PROFILE -b:a:$track_idx $bitrate"
-	    fi
-	    track_idx=$((track_idx + 1))
-    done
-    fi
-    # Exactly one audio track may carry the default/enabled flag. Make the
-    # preferred track (output a:0) default and strip the flag from every other
-    # output audio track, so a source that shipped more than one "default" audio
-    # track (e.g. an English dub flagged alongside the Japanese original) doesn't
-    # leave the container with two enabled tracks and ambiguous player behavior.
-    # Relative +/-default is used so other flags (commentary, original, ...) survive.
-    if [[ $num_audio -gt 0 ]]; then
-	    audio_opts="$audio_opts -disposition:a:0 +default"
-	    local extra_a
-	    for ((extra_a=1; extra_a<track_idx; extra_a=extra_a+1)); do
-		    audio_opts="$audio_opts -disposition:a:$extra_a -default"
-	    done
-    fi
-
-    # Smart subtitle handling with language filtering
-    local num_subs=$(count_streams "$source_file" s)
-
-    # Build subtitle mapping - only include subtitles in our language(s)
-    local sub_opts=""
-    local sub_track_idx=0
-    declare -A input_to_output_sub_map
-    declare -a sub_out_codecs  # output codec per output track index
-
-    for ((i=0; i<num_subs; i=i+1)); do
-	    # Check if we should include this subtitle track
-	    if [[ "$(should_include_subtitle_track "$source_file" $i)" == "true" ]]; then
-		    local sub_codec
-		    sub_codec=$(get_subtitle_output_codec "$source_file" $i)
-		    if [[ "$sub_codec" == "drop" ]]; then
-			    echo -e "${YELLOW}    Skipping subtitle track $i: codec incompatible with MKV output${RESET}" >&2
-			    continue
-		    fi
-		    sub_opts="$sub_opts -map 0:s:$i"
-		    sub_out_codecs[$sub_track_idx]="$sub_codec"
-		    input_to_output_sub_map[$i]=$sub_track_idx
-		    sub_track_idx=$((sub_track_idx + 1))
-	    fi
-    done
-
-    # Add per-track codec options (converts incompatible formats, e.g. mov_text → srt)
-    if [[ $sub_track_idx -gt 0 ]]; then
-	    for ((i=0; i<sub_track_idx; i=i+1)); do
-		    sub_opts="$sub_opts -c:s:$i ${sub_out_codecs[$i]}"
-	    done
-
-	# Determine which subtitle should be enabled by default, and whether it is
-	# a forced/signs track (forced tracks get both 'default' and 'forced' so
-	# compliant players show them even with subtitles otherwise turned off).
-	local sub_default_input_idx sub_default_kind
-	if [[ -n "$precomputed_sub_spec" ]]; then
-		IFS='|' read -r sub_default_input_idx sub_default_kind <<< "$precomputed_sub_spec"
-	else
-		IFS='|' read -r sub_default_input_idx sub_default_kind \
-			<<< "$(select_default_subtitle "$source_file" "$default_audio_lang" "$LANGUAGE")"
+		# Build filter chain
+		vf=$(build_vf "$source_file" "$encoder_type" "$bit_depth" "${ANALYSIS_CACHE[$source_file]}")
 	fi
 
-	# Check if the chosen subtitle exists in our filtered set
-	if [[ "$sub_default_input_idx" != "-1" ]] && [[ -v input_to_output_sub_map[$sub_default_input_idx] ]]; then
-		# Map input index to output index
-		local sub_default_output_idx="${input_to_output_sub_map[$sub_default_input_idx]}"
-		# Forced tracks: default+forced. Full tracks: default. Everything else: cleared.
-		local default_disposition="default"
-		[[ "$sub_default_kind" == "forced" ]] && default_disposition="default+forced"
+	# Count audio tracks
+	local num_audio
+	num_audio=$(count_streams "$source_file" a)
+
+	# Determine preferred audio track
+	local preferred_audio_lang=""
+	if [[ "$PREFER_ORIGINAL" == "true" && -n "$ORIGINAL_LANGUAGE" ]]; then
+		preferred_audio_lang="$ORIGINAL_LANGUAGE"
+	fi
+
+	local default_audio_idx default_audio_lang
+	IFS='|' read -r default_audio_idx default_audio_lang <<< "$(get_audio_track_info "$source_file" "$preferred_audio_lang")"
+
+	# Build audio options
+	local audio_opts=""
+
+	# Check whether the default audio track uses a container-specific PCM format
+	# (pcm_bluray, pcm_dvd) that cannot be safely copied to a standard muxer.
+	local has_pcm_bluray=false
+	if [[ $num_audio -gt 0 ]] && needs_audio_remux "$source_file" "$default_audio_idx"; then
+		has_pcm_bluray=true
+	fi
+
+	# Map the preferred audio track first. A file may legitimately have no audio
+	# (silent films, or audio stripped in a prior edit); in that case we map no
+	# audio at all rather than emitting a -map for a stream that doesn't exist,
+	# which would make ffmpeg abort.
+	if [[ $num_audio -eq 0 ]]; then
+		echo -e "${YELLOW}    No audio tracks found; output will have no audio${RESET}" >&2
+	elif [[ "$has_pcm_bluray" == "true" ]]; then
+		# pcm_bluray must be converted - use FLAC for lossless preservation
+		audio_opts="-map 0:a:$default_audio_idx -c:a:0 flac"
+	elif [[ "$COPY_ONLY" == "true" || "$AUDIO_COPY_FIRST" == "true" ]]; then
+		audio_opts="-map 0:a:$default_audio_idx -c:a:0 copy"
+	else
+		audio_opts="-map 0:a:$default_audio_idx $(get_audio_encode_opts "$source_file" "$default_audio_idx" 0)"
+	fi
+
+	# Map remaining audio tracks. track_idx doubles as the running count of
+	# output audio tracks; it starts at 1 because the preferred track above is
+	# output audio 0.
+	local track_idx=1 i
+	if [[ $num_audio -gt 1 ]]; then
+		for ((i=0; i<num_audio; i=i+1)); do
+			if [[ $i -eq $default_audio_idx ]]; then
+				continue
+			fi
+
+			# Check if we should include this track
+			if [[ "$(should_include_audio_track "$source_file" $i)" != "true" ]]; then
+				continue
+			fi
+
+			# Tracks already in an efficient lossy format (Opus, AAC, ...) are
+			# copied as-is: re-encoding them only compounds generational loss for
+			# negligible space savings. Everything else is encoded to AAC at a
+			# channel-appropriate bitrate. In copy-only mode every track is
+			# copied (FLAC only where a stream can't be muxed verbatim).
+			if [[ "$COPY_ONLY" == "true" ]]; then
+				if needs_audio_remux "$source_file" "$i"; then
+					audio_opts="$audio_opts -map 0:a:$i -c:a:$track_idx flac"
+				else
+					audio_opts="$audio_opts -map 0:a:$i -c:a:$track_idx copy"
+				fi
+			elif audio_track_is_passthrough "$source_file" $i; then
+				audio_opts="$audio_opts -map 0:a:$i -c:a:$track_idx copy"
+			else
+				audio_opts="$audio_opts -map 0:a:$i $(get_audio_encode_opts "$source_file" "$i" "$track_idx")"
+			fi
+			track_idx=$((track_idx + 1))
+		done
+	fi
+	# Exactly one audio track may carry the default/enabled flag. Make the
+	# preferred track (output a:0) default and strip the flag from every other
+	# output audio track, so a source that shipped more than one "default" audio
+	# track (e.g. an English dub flagged alongside the Japanese original) doesn't
+	# leave the container with two enabled tracks and ambiguous player behavior.
+	# Relative +/-default is used so other flags (commentary, original, ...) survive.
+	if [[ $num_audio -gt 0 ]]; then
+		audio_opts="$audio_opts -disposition:a:0 +default"
+		local extra_a
+		for ((extra_a=1; extra_a<track_idx; extra_a=extra_a+1)); do
+			audio_opts="$audio_opts -disposition:a:$extra_a -default"
+		done
+	fi
+
+	# Smart subtitle handling with language filtering
+	local num_subs
+	num_subs=$(count_streams "$source_file" s)
+
+	# Build subtitle mapping - only include subtitles in our language(s)
+	local sub_opts=""
+	local sub_track_idx=0
+	local -A input_to_output_sub_map=()
+	local -a sub_out_codecs=()  # output codec per output track index
+
+	for ((i=0; i<num_subs; i=i+1)); do
+		# Check if we should include this subtitle track
+		if [[ "$(should_include_subtitle_track "$source_file" $i)" == "true" ]]; then
+			local sub_codec
+			sub_codec=$(get_subtitle_output_codec "$source_file" $i)
+			if [[ "$sub_codec" == "drop" ]]; then
+				local src_sub_codec
+				src_sub_codec=$(probe_value "$source_file" "s:$i" codec_name)
+				echo -e "${YELLOW}    Skipping subtitle track $i: ${src_sub_codec:-unknown codec} can't be carried in MKV output${RESET}" >&2
+				continue
+			fi
+			sub_opts="$sub_opts -map 0:s:$i"
+			sub_out_codecs[sub_track_idx]="$sub_codec"
+			input_to_output_sub_map[$i]=$sub_track_idx
+			sub_track_idx=$((sub_track_idx + 1))
+		fi
+	done
+
+	# Add per-track codec options (converts incompatible formats, e.g. mov_text → srt)
+	if [[ $sub_track_idx -gt 0 ]]; then
+		for ((i=0; i<sub_track_idx; i=i+1)); do
+			sub_opts="$sub_opts -c:s:$i ${sub_out_codecs[$i]}"
+		done
+
+		# Determine which subtitle should be enabled by default, and whether it is
+		# a forced/signs track (forced tracks get both 'default' and 'forced' so
+		# compliant players show them even with subtitles otherwise turned off).
+		local sub_default_input_idx sub_default_kind
+		if [[ -n "$precomputed_sub_spec" ]]; then
+			IFS='|' read -r sub_default_input_idx sub_default_kind <<< "$precomputed_sub_spec"
+		else
+			IFS='|' read -r sub_default_input_idx sub_default_kind \
+				<<< "$(select_default_subtitle "$source_file" "$default_audio_lang" "$LANGUAGE")"
+		fi
+
+		# Dispositions are set RELATIVELY (+/-), as for audio and video, so the
+		# other flags on each track — forced on a track we didn't pick,
+		# hearing_impaired, commentary — survive. Earlier versions set them
+		# absolutely ("0", "default"), which wiped every other flag.
+		local sub_default_output_idx=-1
+		if [[ "$sub_default_input_idx" != "-1" && -n "${input_to_output_sub_map[$sub_default_input_idx]+x}" ]]; then
+			sub_default_output_idx="${input_to_output_sub_map[$sub_default_input_idx]}"
+		fi
+		local default_disposition="+default"
+		[[ "$sub_default_kind" == "forced" ]] && default_disposition="+default+forced"
 		for ((i=0; i<sub_track_idx; i=i+1)); do
 			if [[ $i -eq $sub_default_output_idx ]]; then
 				sub_opts="$sub_opts -disposition:s:$i $default_disposition"
 			else
-				sub_opts="$sub_opts -disposition:s:$i 0"
+				sub_opts="$sub_opts -disposition:s:$i -default"
 			fi
 		done
-	else
-		# No default subtitle, set all to 0
-		for ((i=0; i<sub_track_idx; i=i+1)); do
-			sub_opts="$sub_opts -disposition:s:$i 0"
-		done
 	fi
-    fi
 
-    # Assemble the ffmpeg invocation as an argument array and execute it
-    # directly (see the call sites) instead of building a string for eval. eval
-    # re-parses its argument as shell source, so a backtick, $, or quote in a
-    # filename becomes live syntax (a stray backtick in an episode title is what
-    # exposed this). An array passes every argument through literally. The option
-    # groups spliced in with read -ra (priority prefix, input options, audio and
-    # subtitle maps) are script-generated tokens with no embedded spaces, so
-    # word-splitting them is safe; only the file paths carry arbitrary
-    # characters, and those are added as single elements.
-    local priority_prefix=$(build_priority_prefix)
-    local -a prefix_arr=() input_arr=() audio_arr=() subs_arr=()
-    [[ -n "$priority_prefix" ]] && read -ra prefix_arr <<< "$priority_prefix"
-    [[ -n "$input_opts" ]] && read -ra input_arr <<< "$input_opts"
-    [[ -n "$audio_opts" ]] && read -ra audio_arr <<< "$audio_opts"
-    [[ -n "$sub_opts" ]] && read -ra subs_arr <<< "$sub_opts"
+	# --target-size: everything but the video is predictable, so the video
+	# gets whatever the target leaves after them and a safety margin. The
+	# resulting rate runs through the --bitrate machinery below (a local
+	# VIDEO_BITRATE shadows the global for this build).
+	local VIDEO_BITRATE="$VIDEO_BITRATE"
+	if [[ -n "$TARGET_SIZE_BYTES" && "$COPY_ONLY" != "true" ]]; then
+		local ts_secs ts_other ts_budget ts_kbps
+		ts_secs=$(get_duration "$source_file")
+		if ! [[ "$ts_secs" =~ ^[0-9]+\.?[0-9]*$ ]] || [[ "$(echo "$ts_secs <= 0" | bc -l)" == "1" ]]; then
+			echo -e "${RED}--target-size: can't read the duration of $(basename "$source_file")${RESET}" >&2
+			return 1
+		fi
+		ts_other=$(estimate_nonvideo_bytes "$source_file" "$audio_opts" "$sub_opts" "$ts_secs")
+		if [[ "$ts_other" == unknown* ]]; then
+			echo -e "${RED}--target-size: can't predict the size of the ${ts_other#unknown }.${RESET}" >&2
+			echo "  Use --bitrate instead, or drop the track (e.g. --language / --all-audio choices)." >&2
+			return 1
+		fi
+		ts_budget=$(echo "$TARGET_SIZE_BYTES * (1 - $TARGET_SIZE_MARGIN) - $ts_other" | bc -l)
+		ts_kbps=$(printf '%.0f' "$(echo "$ts_budget * 8 / $ts_secs / 1000" | bc -l)")
+		if [[ "$ts_kbps" -lt 100 ]]; then
+			echo -e "${RED}--target-size ${TARGET_SIZE_ARG}: audio, subtitles and attachments alone need $(( ts_other / 1048576 )) MiB, leaving ${ts_kbps} kbps for video — too little.${RESET}" >&2
+			return 1
+		fi
+		VIDEO_BITRATE="${ts_kbps}k"
+		echo -e "    ${BOLD}Target size:${RESET} ${TARGET_SIZE_ARG} — other tracks $(( ts_other / 1048576 )) MiB, video ${ts_kbps} kbps" >&2
+		if [[ "$encoder_type" == "vaapi" ]]; then
+			echo -e "    ${YELLOW}Hardware rate control is best effort and may miss the size; --codec libx265 (two-pass) is the reliable way to hit it${RESET}" >&2
+		fi
+	fi
 
-    # fieldmatch logs a per-frame "still interlaced" warning for every frame it
-    # can't match. Those are harmless here — the yadif cleanup handles them
-    # downstream — but on mixed-cadence anime they flood thousands of lines and
-    # bury the script's own output (and the matroska muxer adds VFR "new
-    # cluster" chatter on top). Drop the encode to error level to mute the
-    # benign noise; -stats still draws the live progress bar and genuine errors
-    # still surface. An explicitly verbose FFMPEG_LOGLEVEL is respected so
-    # debugging sessions keep the full firehose.
-    local encode_loglevel="$FFMPEG_LOGLEVEL"
-    if [[ "$vf" == *fieldmatch* ]]; then
-	    case "$FFMPEG_LOGLEVEL" in
-		    verbose|debug|trace) : ;;
-		    *) encode_loglevel="error" ;;
-	    esac
-    fi
+	# Assemble the ffmpeg invocation as an argument array and execute it
+	# directly (see the call sites) instead of building a string for eval. eval
+	# re-parses its argument as shell source, so a backtick, $, or quote in a
+	# filename becomes live syntax (a stray backtick in an episode title is what
+	# exposed this). An array passes every argument through literally. The option
+	# groups spliced in with read -ra (priority prefix, input options, audio and
+	# subtitle maps) are script-generated tokens with no embedded spaces, so
+	# word-splitting them is safe; only the file paths carry arbitrary
+	# characters, and those are added as single elements.
+	local priority_prefix
+	priority_prefix=$(build_priority_prefix)
+	local -a prefix_arr=() input_arr=() audio_arr=() subs_arr=()
+	[[ -n "$priority_prefix" ]] && read -ra prefix_arr <<< "$priority_prefix"
+	[[ -n "$input_opts" ]] && read -ra input_arr <<< "$input_opts"
+	[[ -n "$audio_opts" ]] && read -ra audio_arr <<< "$audio_opts"
+	[[ -n "$sub_opts" ]] && read -ra subs_arr <<< "$sub_opts"
 
-    FFMPEG_CMD=("${prefix_arr[@]}" ffmpeg -hide_banner -loglevel "$encode_loglevel" -stats)
-    local probe_args=()
-    get_probe_args "$source_file" probe_args
-    FFMPEG_CMD+=("${probe_args[@]}")
-    FFMPEG_CMD+=("${input_arr[@]}" -i "$source_file" -map 0:v:0)
-    # The video track needs the default flag for the same reason audio does:
-    # ffmpeg carries the source disposition through verbatim, and the matroska
-    # muxer then writes FlagDefault=0 for a stream that never had it (common on
-    # DVD/VOB and MPEG-TS rips, and on anything remuxed from a container with no
-    # equivalent flag). That leaves a compliant MKV with no enabled video track,
-    # which players resolve by guessing — usually harmless, but it trips up
-    # stricter players and anything doing automated track selection. Only one
-    # video stream is ever mapped, so it's unambiguously the one to flag.
-    # Relative +default so other flags on the stream survive.
-    FFMPEG_CMD+=(-disposition:v:0 +default)
-    FFMPEG_CMD+=("${audio_arr[@]}" "${subs_arr[@]}")
+	# fieldmatch logs a per-frame "still interlaced" warning for every frame it
+	# can't match. Those are harmless here — the yadif cleanup handles them
+	# downstream — but on mixed-cadence anime they flood thousands of lines and
+	# bury the script's own output (and the matroska muxer adds VFR "new
+	# cluster" chatter on top). Drop the encode to error level to mute the
+	# benign noise; -stats still draws the live progress bar and genuine errors
+	# still surface. An explicitly verbose FFMPEG_LOGLEVEL is respected so
+	# debugging sessions keep the full firehose.
+	local encode_loglevel="$FFMPEG_LOGLEVEL"
+	if [[ "$vf" == *fieldmatch* ]]; then
+		case "$FFMPEG_LOGLEVEL" in
+			verbose|debug|trace) : ;;
+			*) encode_loglevel="error" ;;
+		esac
+	fi
 
-    if [[ "$COPY_ONLY" == "true" ]]; then
-	    # Remux: keep the video stream verbatim. Track mapping, audio/subtitle
-	    # codecs, dispositions, and chapters are already resolved above exactly
-	    # as they would be for an encode; only the video codec changes to copy.
-	    FFMPEG_CMD+=(-c:v copy)
-    elif [[ "$encoder_type" == "vaapi" ]]; then
-	    local vaapi_profile=$(get_vaapi_profile "$bit_depth")
-	    # hevc_vaapi's -qp is an integer AVOption: a fractional QUALITY like "20.6"
-	    # is silently rounded by ffmpeg, so the hardware path never honors the
-	    # fractional precision the software (CRF) path does. Round it here so the
-	    # value we pass is explicit and we can tell the user when it differs.
-	    local vaapi_qp="$QUALITY"
-	    if [[ "$QUALITY" == *.* ]]; then
-		    vaapi_qp=$(printf '%.0f' "$QUALITY")
-		    echo -e "    ${BOLD}Quality:${RESET}     QP ${vaapi_qp} (rounded from ${QUALITY}; hevc_vaapi uses integer QP)" >&2
-	    fi
-	    FFMPEG_CMD+=(-c:v "$actual_codec" -vaapi_device "$VAAPI_DEVICE" -rc_mode CQP -qp "$vaapi_qp")
-	    [[ -n "$VAAPI_COMPRESSION_LEVEL" ]] && FFMPEG_CMD+=(-compression_level "$VAAPI_COMPRESSION_LEVEL")
-	    # -bf is ignored by hevc_vaapi on AMD (all VCN); effective on libx265/h264_vaapi only
-	    FFMPEG_CMD+=(-g "$GOP_SIZE" -keyint_min "$MIN_KEYINT" -bf "$BFRAMES" -low_power false)
-	    FFMPEG_CMD+=(-refs "$REFS" -profile:v "$vaapi_profile")
-	    [[ -n "$vf" ]] && FFMPEG_CMD+=(-vf "$vf")
-    else
-	    local x265_profile pix_fmt x265_params
-	    IFS='|' read -r x265_profile pix_fmt x265_params <<< "$(build_x265_params "$bit_depth" "$height")"
-	    FFMPEG_CMD+=(-c:v "$actual_codec" -preset "$PRESET")
-	    [[ -n "$X265_TUNE" ]] && FFMPEG_CMD+=(-tune "$X265_TUNE")
-	    FFMPEG_CMD+=(-crf "$QUALITY" -pix_fmt "$pix_fmt")
-	    [[ -n "$vf" ]] && FFMPEG_CMD+=(-vf "$vf")
-	    FFMPEG_CMD+=(-x265-params "$x265_params")
-    fi
+	FFMPEG_CMD=("${prefix_arr[@]}" ffmpeg -hide_banner -loglevel "$encode_loglevel" -stats)
+	# Without a terminal on stdin, ffmpeg's keyboard handling would consume
+	# whatever stdin is (breaking `... | while read d; do transcode-monster.sh
+	# "$d"; done`) or stop the job with SIGTTIN when backgrounded. Interactive
+	# runs keep 'q' to quit; -stats works either way.
+	[[ -t 0 ]] || FFMPEG_CMD+=(-nostdin)
+	local probe_args=()
+	get_probe_args "$source_file" probe_args
+	FFMPEG_CMD+=("${probe_args[@]}")
+	# 0:V:0 rather than 0:v:0: capital V skips attached pictures, so a cover
+	# image stored as a video stream can never be picked as "the" video.
+	FFMPEG_CMD+=("${input_arr[@]}" -i "$source_file" -map 0:V:0)
+	# The video track needs the default flag for the same reason audio does:
+	# ffmpeg carries the source disposition through verbatim, and the matroska
+	# muxer then writes FlagDefault=0 for a stream that never had it (common on
+	# DVD/VOB and MPEG-TS rips, and on anything remuxed from a container with no
+	# equivalent flag). That leaves a compliant MKV with no enabled video track,
+	# which players resolve by guessing — usually harmless, but it trips up
+	# stricter players and anything doing automated track selection. Only one
+	# video stream is ever mapped, so it's unambiguously the one to flag.
+	# Relative +default so other flags on the stream survive.
+	FFMPEG_CMD+=(-disposition:v:0 +default)
+	FFMPEG_CMD+=("${audio_arr[@]}" "${subs_arr[@]}")
+	# Attachments — above all the fonts an ASS subtitle track is styled with.
+	# Without them the subtitles still render, but in a fallback font. The '?'
+	# makes the map optional, so sources with none are unaffected.
+	FFMPEG_CMD+=(-map '0:t?')
 
-    # mpdecimate (adaptive IVTC) yields variable frame durations: pulldown
-    # duplicates are dropped in film sections while unique frames survive in
-    # interlaced-video/effects sections. Emit VFR so survivors keep their own
-    # timestamps; forcing CFR here would re-pad to a constant rate and put back
-    # exactly the judder mpdecimate removed. Keyed off the filter string so we
-    # don't depend on a flag leaking out of build_vf's command substitution.
-    if [[ "$COPY_ONLY" != "true" && "$vf" == *mpdecimate* ]]; then
-	    FFMPEG_CMD+=(-fps_mode vfr)
-    fi
+	if [[ "$COPY_ONLY" == "true" ]]; then
+		# Remux: keep the video stream verbatim. Track mapping, audio/subtitle
+		# codecs, dispositions, and chapters are already resolved above exactly
+		# as they would be for an encode; only the video codec changes to copy.
+		FFMPEG_CMD+=(-c:v copy)
+	elif [[ "$encoder_type" == "vaapi" ]]; then
+		local vaapi_profile
+		vaapi_profile=$(get_vaapi_profile "$bit_depth")
+		# hevc_vaapi's -qp is an integer AVOption: a fractional QUALITY like "20.6"
+		# is silently rounded by ffmpeg, so the hardware path never honors the
+		# fractional precision the software (CRF) path does. Round it here so the
+		# value we pass is explicit and we can tell the user when it differs.
+		FFMPEG_CMD+=(-c:v "$actual_codec" -vaapi_device "$VAAPI_DEVICE")
+		if [[ -n "$VIDEO_BITRATE" ]]; then
+			# Hardware encoders have no two-pass mode, so a bitrate target is
+			# single-pass VBR: the rate controller holds the running average
+			# to the target, with peaks allowed to twice that for hard scenes.
+			# Over a feature-length encode the average lands close; what it
+			# can't do is move bits from easy scenes to hard ones the way a
+			# two-pass (or constant-quality) encode does.
+			local kbps rc_kbps
+			kbps=$(bitrate_to_kbps "$VIDEO_BITRATE")
+			rc_kbps="$kbps"
+			# The rate controller budgets bits per frame at the nominal frame
+			# rate. Adaptive IVTC (mpdecimate, VFR) drops one frame in five
+			# from film sections, so the real average would land ~20% under
+			# target. Scale by 5:4 — exact for pure film, an overshoot for the
+			# video stretches of a mixed-cadence source.
+			if [[ "$vf" == *mpdecimate* ]]; then
+				rc_kbps=$(( kbps * 5 / 4 ))
+				echo -e "    ${BOLD}Rate:${RESET}        VFR inverse telecine — rate control set to ${rc_kbps} kbps so film sections average ${kbps}" >&2
+			fi
+			FFMPEG_CMD+=(-rc_mode VBR -b:v "${rc_kbps}k" -maxrate "$((rc_kbps * 2))k" -bufsize "$((rc_kbps * 4))k")
+			echo -e "    ${BOLD}Rate:${RESET}        ${kbps} kbps average, single-pass VBR (peak $((kbps * 2)) kbps)" >&2
+		else
+			local vaapi_qp="$QUALITY"
+			if [[ "$QUALITY" == *.* ]]; then
+				vaapi_qp=$(printf '%.0f' "$QUALITY")
+				echo -e "    ${BOLD}Quality:${RESET}     QP ${vaapi_qp} (rounded from ${QUALITY}; hevc_vaapi uses integer QP)" >&2
+			fi
+			FFMPEG_CMD+=(-rc_mode CQP -qp "$vaapi_qp")
+		fi
+		[[ -n "$VAAPI_COMPRESSION_LEVEL" ]] && FFMPEG_CMD+=(-compression_level "$VAAPI_COMPRESSION_LEVEL")
+		# -bf is ignored by hevc_vaapi on AMD (all VCN); effective on libx265/h264_vaapi only
+		FFMPEG_CMD+=(-g "$GOP_SIZE" -keyint_min "$MIN_KEYINT" -bf "$BFRAMES")
+		# Low-power (VDENC) entrypoint. Some GPUs — Intel Arc among them — only
+		# offer HEVC encode through it, and the full entrypoint request fails
+		# there; everywhere else the full entrypoint is the better encoder.
+		case "$VAAPI_LOW_POWER" in
+			true|1)  FFMPEG_CMD+=(-low_power 1) ;;
+			false|0) FFMPEG_CMD+=(-low_power 0) ;;
+			*)
+				local vaapi_entry_profile
+				case "$bit_depth" in 12) vaapi_entry_profile="Main12" ;; 10) vaapi_entry_profile="Main10" ;; *) vaapi_entry_profile="Main" ;; esac
+				if [[ "$(vaapi_encode_entrypoint "$vaapi_entry_profile")" == "lp" ]]; then
+					FFMPEG_CMD+=(-low_power 1)
+				fi
+				;;
+		esac
+		FFMPEG_CMD+=(-refs "$REFS" -profile:v "$vaapi_profile")
+		[[ -n "$vf" ]] && FFMPEG_CMD+=(-vf "$vf")
+	else
+		local x265_profile pix_fmt x265_params
+		IFS='|' read -r x265_profile pix_fmt x265_params <<< "$(build_x265_params "$bit_depth" "$source_file")"
+		local -a x265_rc=(-crf "$QUALITY")
+		local x265_main_params="$x265_params"
+		if [[ -n "$VIDEO_BITRATE" ]]; then
+			# Two-pass: the first pass analyses the whole encode and writes
+			# per-frame statistics, the second spends the bit budget where the
+			# statistics say it's needed. That is what makes an average bitrate
+			# both accurate and well-distributed; single-pass ABR can only hit
+			# the average by reacting as it goes. The statistics files sit
+			# beside the scratch output and are removed with it.
+			local kbps stats_file
+			kbps=$(bitrate_to_kbps "$VIDEO_BITRATE")
+			# Beside the output, not in /tmp: the cutree companion file runs to
+			# gigabytes on a feature film, too much for a RAM-backed /tmp. x265
+			# separates its parameters with ':', so a path containing one
+			# can't be passed; fall back to /var/tmp (disk-backed) for those.
+			stats_file="${output_file}.x265-stats"
+			if [[ "$stats_file" == *:* ]]; then
+				stats_file="${TMPDIR:-/var/tmp}/transcode-monster-$$-$(basename "${output_file//:/_}").x265-stats"
+			fi
+			x265_rc=(-b:v "${kbps}k")
+			x265_main_params="${x265_params}:pass=2:stats=${stats_file}"
+			echo -e "    ${BOLD}Rate:${RESET}        ${kbps} kbps average, two-pass" >&2
 
-    # Tag output color for sources we resolved by convention (untagged SD→BT.601,
-    # untagged HD→BT.709). Pure VUI metadata, no pixel conversion — SD DVDs are
-    # BT.601 but ship untagged, so this declares it instead of warning. Sources
-    # that were genuinely converted (bt601/bt709) already got tagged by the
-    # colorspace filter, so they don't match here. Decision-only call, hence quiet.
-    if [[ "$COPY_ONLY" != "true" ]]; then
-	    local cs_decision=$(get_colorspace_conversion "$source_file" "$height" quiet)
-	    if [[ "$cs_decision" == "tag601" ]]; then
-		    if [[ "$height" =~ ^[0-9]+$ && $height -gt 480 ]]; then
-			    FFMPEG_CMD+=(-colorspace bt470bg -color_primaries bt470bg -color_trc smpte170m)
-		    else
-			    FFMPEG_CMD+=(-colorspace smpte170m -color_primaries smpte170m -color_trc smpte170m)
-		    fi
-	    elif [[ "$cs_decision" == "tag709" ]]; then
-		    FFMPEG_CMD+=(-colorspace bt709 -color_primaries bt709 -color_trc bt709)
-	    fi
-    fi
+			# Pass 1: video only, same filters and encoder settings, no output.
+			# x265's slow-firstpass default keeps the analysis quick.
+			FFMPEG_PASS1_CMD=("${prefix_arr[@]}" ffmpeg -hide_banner -loglevel "$encode_loglevel" -stats)
+			[[ -t 0 ]] || FFMPEG_PASS1_CMD+=(-nostdin)
+			FFMPEG_PASS1_CMD+=("${probe_args[@]}" "${input_arr[@]}" -i "$source_file" -map 0:V:0 -an -sn -dn)
+			FFMPEG_PASS1_CMD+=(-c:v "$actual_codec" -preset "$PRESET")
+			[[ -n "$X265_TUNE" ]] && FFMPEG_PASS1_CMD+=(-tune "$X265_TUNE")
+			FFMPEG_PASS1_CMD+=(-b:v "${kbps}k" -pix_fmt "$pix_fmt")
+			[[ -n "$vf" ]] && FFMPEG_PASS1_CMD+=(-vf "$vf")
+			FFMPEG_PASS1_CMD+=(-x265-params "${x265_params}:pass=1:stats=${stats_file}")
+			[[ "$vf" == *mpdecimate* ]] && FFMPEG_PASS1_CMD+=(-fps_mode vfr)
+			FFMPEG_PASS1_CMD+=(-f null -)
 
-    # Chapter handling. A whole-file encode keeps the source chapters (-map_chapters 0).
-    # A chapter-split segment (non-empty input_opts, i.e. -ss/-t applied) must NOT:
-    # ffmpeg copies the *entire* source chapter list, shifts it by -ss, and clamps
-    # the pre-window entries to zero — so the segment ends up with a zero-length
-    # chapter at 0:00 and trailing chapters that point past its own end. Disable
-    # chapter mapping (-map_chapters -1) on split segments so each episode has a
-    # clean, empty chapter list instead of phantom marks from its neighbors.
-    if [[ -n "$input_opts" ]]; then
-	    FFMPEG_CMD+=(-map_chapters -1 -f "$CONTAINER" "$output_file" -y)
-    else
-	    FFMPEG_CMD+=(-map_chapters 0 -f "$CONTAINER" "$output_file" -y)
-    fi
+			# Same per-frame budgeting issue as on hardware, but here pass 1
+			# counts the frames that actually come out, so run_built_command
+			# corrects the pass-2 target exactly.
+			if [[ "$vf" == *mpdecimate* ]]; then
+				local seg_secs=""
+				if [[ "$input_opts" =~ -t[[:space:]]+([0-9.]+) ]]; then
+					seg_secs="${BASH_REMATCH[1]}"
+				else
+					local total_secs start_secs=0
+					total_secs=$(get_duration "$source_file")
+					[[ "$input_opts" =~ -ss[[:space:]]+([0-9.]+) ]] && start_secs="${BASH_REMATCH[1]}"
+					[[ "$total_secs" =~ ^[0-9.]+$ ]] && seg_secs=$(echo "$total_secs - $start_secs" | bc -l)
+				fi
+				local nominal_fps
+				nominal_fps=$(get_frame_rate "$source_file")
+				if [[ -n "$seg_secs" && "$nominal_fps" != "0" ]]; then
+					TWO_PASS_VFR_FIX="$kbps $nominal_fps $seg_secs"
+				fi
+			fi
+		fi
+		FFMPEG_CMD+=(-c:v "$actual_codec" -preset "$PRESET")
+		[[ -n "$X265_TUNE" ]] && FFMPEG_CMD+=(-tune "$X265_TUNE")
+		FFMPEG_CMD+=("${x265_rc[@]}" -pix_fmt "$pix_fmt")
+		[[ -n "$vf" ]] && FFMPEG_CMD+=(-vf "$vf")
+		FFMPEG_CMD+=(-x265-params "$x265_main_params")
+	fi
+
+	# mpdecimate (adaptive IVTC) yields variable frame durations: pulldown
+	# duplicates are dropped in film sections while unique frames survive in
+	# interlaced-video/effects sections. Emit VFR so survivors keep their own
+	# timestamps; forcing CFR here would re-pad to a constant rate and put back
+	# exactly the judder mpdecimate removed. Keyed off the filter string so we
+	# don't depend on a flag leaking out of build_vf's command substitution.
+	if [[ "$COPY_ONLY" != "true" && "$vf" == *mpdecimate* ]]; then
+		FFMPEG_CMD+=(-fps_mode vfr)
+	fi
+
+	# Tag output color for sources we resolved by convention (untagged SD→BT.601,
+	# untagged HD→BT.709). Pure VUI metadata, no pixel conversion — SD DVDs are
+	# BT.601 but ship untagged, so this declares it instead of warning. Sources
+	# that were genuinely converted (bt601/bt709) already got tagged by the
+	# colorspace filter, so they don't match here. Decision-only call, hence quiet.
+	if [[ "$COPY_ONLY" != "true" ]]; then
+		local cs_decision
+		cs_decision=$(get_colorspace_conversion "$source_file" "$height" quiet)
+		if [[ "$cs_decision" == "tag601" ]]; then
+			if [[ "$height" =~ ^[0-9]+$ && $height -gt 480 ]]; then
+				FFMPEG_CMD+=(-colorspace bt470bg -color_primaries bt470bg -color_trc smpte170m)
+			else
+				FFMPEG_CMD+=(-colorspace smpte170m -color_primaries smpte170m -color_trc smpte170m)
+			fi
+		elif [[ "$cs_decision" == "tag709" ]]; then
+			FFMPEG_CMD+=(-colorspace bt709 -color_primaries bt709 -color_trc bt709)
+		fi
+	fi
+
+	# Chapter handling. A whole-file encode keeps the source chapters (-map_chapters 0).
+	# A chapter-split segment (non-empty input_opts, i.e. -ss/-t applied) must NOT:
+	# ffmpeg copies the *entire* source chapter list, shifts it by -ss, and clamps
+	# the pre-window entries to zero — so the segment ends up with a zero-length
+	# chapter at 0:00 and trailing chapters that point past its own end. Disable
+	# chapter mapping (-map_chapters -1) on split segments so each episode has a
+	# clean, empty chapter list instead of phantom marks from its neighbors.
+	if [[ -n "$input_opts" ]]; then
+		FFMPEG_CMD+=(-map_chapters -1 -f "$CONTAINER" "$output_file" -y)
+	else
+		FFMPEG_CMD+=(-map_chapters 0 -f "$CONTAINER" "$output_file" -y)
+	fi
+}
+
+# Print what build_ffmpeg_command assembled (dry runs).
+print_built_command() {
+	if [[ ${#FFMPEG_PASS1_CMD[@]} -gt 0 ]]; then
+		echo "# Pass 1 of 2"
+		printf '%q ' "${FFMPEG_PASS1_CMD[@]}"; echo
+		echo "# Pass 2 of 2"
+	fi
+	printf '%q ' "${FFMPEG_CMD[@]}"; echo
+}
+
+# Run what build_ffmpeg_command assembled: the first pass when there is one,
+# then the encode. Returns ffmpeg's status. Two-pass statistics are removed
+# afterwards either way (cleanup_partial_output covers an interrupt).
+run_built_command() {
+	local rc=0 stats=""
+	if [[ ${#FFMPEG_PASS1_CMD[@]} -gt 0 ]]; then
+		stats=$(printf '%s\n' "${FFMPEG_CMD[@]}" | grep -oP ':stats=\K.*' | head -1 || true)
+		echo "    Pass 1 of 2 (analysis)"
+		"${FFMPEG_PASS1_CMD[@]}" || rc=$?
+		if [[ $rc -eq 0 && -n "$TWO_PASS_VFR_FIX" && -f "$stats" ]]; then
+			# x265 writes one stats line ("in:N out:N type:...") per frame.
+			local target nominal secs frames
+			read -r target nominal secs <<<"$TWO_PASS_VFR_FIX"
+			frames=$(grep -c '^in:' "$stats" || true)
+			if [[ "$frames" =~ ^[0-9]+$ && $frames -gt 0 ]]; then
+				local adj eff i
+				adj=$(printf '%.0f' "$(echo "$target * $nominal * $secs / $frames" | bc -l)")
+				eff=$(printf '%.3f' "$(echo "$frames / $secs" | bc -l)")
+				for ((i = 0; i < ${#FFMPEG_CMD[@]}; i++)); do
+					if [[ "${FFMPEG_CMD[i]}" == "-b:v" ]]; then
+						FFMPEG_CMD[i + 1]="${adj}k"
+						break
+					fi
+				done
+				echo "    VFR output averages ${eff} fps — pass 2 rate control set to ${adj} kbps so the file averages ${target}"
+			fi
+		fi
+		[[ $rc -eq 0 ]] && echo "    Pass 2 of 2"
+	fi
+	if [[ $rc -eq 0 ]]; then
+		"${FFMPEG_CMD[@]}" || rc=$?
+	fi
+	if [[ -n "$stats" ]]; then
+		rm -f "$stats" "${stats}.cutree" "${stats}.temp" "${stats}.cutree.temp" 2>/dev/null || true
+	fi
+	return "$rc"
+}
+
+# Run the command build_ffmpeg_command assembled, writing to a scratch file.
+# A failed hardware encode is rebuilt for software and retried once: a source
+# that changes parameters partway through makes ffmpeg re-negotiate formats,
+# and a filtergraph ending in hwupload can't bridge VAAPI surfaces back to a
+# software scaler, so the graph dies with "Error reinitializing filters".
+# Software has no hardware boundary in the graph and reinitializes cleanly.
+# (The rebuild reuses the cached analysis, so the retry costs only the encode.)
+# Any other failure, or a failed retry, ends the run with ffmpeg's status.
+#   $1 source, $2 scratch output, $3 input options, $4 subtitle spec
+run_ffmpeg_with_fallback() {
+	local src="$1" out="$2" in_opts="${3:-}" sub_spec="${4:-}"
+	local rc=0
+	run_built_command || rc=$?
+	[[ $rc -eq 0 ]] && return 0
+
+	if [[ "$COPY_ONLY" != "true" && "$FFMPEG_ENCODER" == "hevc_vaapi" ]]; then
+		echo -e "${YELLOW}    Hardware encode failed (exit ${rc}) — retrying with software encoder${RESET}"
+		rm -f "$out" 2>/dev/null || true
+		SOFTWARE_RETRY="true"
+		build_ffmpeg_command "$src" "$out" "$in_opts" "$sub_spec"
+		SOFTWARE_RETRY="false"
+		rc=0
+		run_built_command || rc=$?
+		if [[ $rc -eq 0 ]]; then
+			SOFTWARE_RETRY_COUNT=$((SOFTWARE_RETRY_COUNT + 1))
+			return 0
+		fi
+	fi
+	error_handler "$LINENO" "${FFMPEG_CMD[*]}" "$rc"
+}
+
+# Add one source file's episode(s) to the global episode_files list: one entry
+# for a whole file, or one per chapter group for a multi-episode file.
+# Entry format: disc_num|disc_dir|episode_num|source_file|start_chapter|end_chapter
+# (chapters -1 = whole file; episode UNKNOWN = resolved later by
+# resolve_unknown_episodes). Runs in the parent shell, which also lets it
+# fill the probe cache before any $()-wrapped helper reads the file.
+collect_episode_file() {
+	local source_file="$1" disc_number="$2" disc_dir="$3"
+	probe_cache_load "$source_file"
+
+	local should_split
+	should_split=$(should_split_by_chapters "$source_file" "$CONTENT_TYPE")
+
+	if [[ "$should_split" == "true" ]]; then
+		local chapters_per_ep
+		if [[ "$CHAPTERS_PER_EPISODE" == "auto" ]]; then
+			chapters_per_ep=$(detect_chapters_per_episode "$source_file")
+			echo "  Auto-detected $chapters_per_ep chapter(s) per episode"
+		else
+			chapters_per_ep="$CHAPTERS_PER_EPISODE"
+			echo "  Using $chapters_per_ep chapter(s) per episode (manual override)"
+		fi
+
+		local chapter_count episode_count src_duration
+		chapter_count=$(get_chapter_count "$source_file")
+		# Ceiling division so a short final episode (indivisible remainder,
+		# e.g. a finale with fewer chapters) gets its own episode instead of
+		# being silently dropped by integer truncation.
+		episode_count=$(( (chapter_count + chapters_per_ep - 1) / chapters_per_ep ))
+		echo "  File has $chapter_count chapters - will split into $episode_count episodes"
+		src_duration=$(get_duration "$source_file")
+		echo "  Source duration: $(format_duration "$src_duration")"
+
+		local ep start_chapter end_chapter
+		for ((ep=0; ep<episode_count; ep=ep+1)); do
+			start_chapter=$((ep * chapters_per_ep))
+			end_chapter=$((start_chapter + chapters_per_ep - 1))
+			# Final episode absorbs any leftover chapters (short last episode)
+			if (( end_chapter > chapter_count - 1 )); then
+				end_chapter=$((chapter_count - 1))
+			fi
+			episode_files+=("$disc_number|$disc_dir|$((ep + 1))|$source_file|$start_chapter|$end_chapter")
+		done
+	else
+		# Regular file - parse episode number from filename (UNKNOWN is fine)
+		local ep_num
+		ep_num=$(get_episode_num "$(basename "$source_file")")
+		episode_files+=("$disc_number|$disc_dir|$ep_num|$source_file|-1|-1")
+	fi
+}
+
+# Input options (-ss/-t) that cut a chapter range out of a source. Echoes them
+# ("-ss S" or "-ss S -t D"); returns 1 if the chapter start is unusable.
+chapter_input_opts() {
+	local source_file="$1" start_ch="$2" end_ch="$3"
+	local -a chapter_times=()
+	readarray -t chapter_times < <(get_chapter_times "$source_file")
+	local start_time="${chapter_times[$start_ch]:-}" end_time=""
+	start_time="${start_time//[[:space:]]/}"
+	[[ "$start_time" =~ ^[0-9]+\.?[0-9]*$ ]] || return 1
+
+	# End time is the start of the chapter after our range
+	if [[ $((end_ch + 1)) -lt ${#chapter_times[@]} ]]; then
+		end_time="${chapter_times[$((end_ch + 1))]}"
+		end_time="${end_time//[[:space:]]/}"
+	fi
+	if [[ "$end_time" =~ ^[0-9]+\.?[0-9]*$ ]]; then
+		echo "-ss $start_time -t $(echo "$end_time - $start_time" | bc)"
+	else
+		echo "-ss $start_time"
+	fi
 }
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -3591,6 +4326,7 @@ SEASON_NUM=""
 EPISODE_NUM=""
 YEAR=""
 DRY_RUN=false
+OUTPUT_DIR_ARG=""
 
 while [[ $# -gt 0 ]]; do
 	case $1 in
@@ -3610,6 +4346,18 @@ while [[ $# -gt 0 ]]; do
 			CONTENT_NAME="$2"
 			shift 2
 			;;
+		-O|--output-dir)
+			if [[ $# -lt 2 || -z "$2" ]]; then
+				echo "Error: $1 needs a directory" >&2
+				exit 1
+			fi
+			OUTPUT_DIR_ARG="$2"
+			shift 2
+			;;
+		--)
+			shift
+			break
+			;;
 		-s|--season)
 			SEASON_NUM="$2"
 			shift 2
@@ -3620,6 +4368,23 @@ while [[ $# -gt 0 ]]; do
 			;;
 		-y|--year)
 			YEAR="$2"
+			shift 2
+			;;
+		--bitrate)
+			if [[ -z "$(bitrate_to_kbps "${2:-}")" ]]; then
+				echo "ERROR: --bitrate takes a rate like 8M, 8000k or 8000000 (got '${2:-}')" >&2
+				exit 1
+			fi
+			VIDEO_BITRATE="$2"
+			shift 2
+			;;
+		--target-size)
+			TARGET_SIZE_BYTES=$(size_to_bytes "${2:-}")
+			if [[ -z "$TARGET_SIZE_BYTES" ]]; then
+				echo "ERROR: --target-size takes a size like 7.5G, 700M or 4GB (got '${2:-}')" >&2
+				exit 1
+			fi
+			TARGET_SIZE_ARG="$2"
 			shift 2
 			;;
 		-q|--quality)
@@ -3840,43 +4605,62 @@ if [[ $# -lt 1 ]]; then
 	exit 1
 fi
 
-# Separate source files/directory from output directory
-# If last arg is a directory AND we have more than one positional arg, it's output_dir
-# OR if last arg looks like a path (contains /) and we have >1 arg, treat as output_dir
-# Otherwise, the single arg is the source
-OUTPUT_DIR_ARG=""
+# Separate source files/directory from output directory.
+#
+# With -O the output is explicit and every positional is a source. Without it,
+# the trailing positional is taken as the output only where that can't be
+# misread:
+#   • exactly two positionals: the second is the output, unless it is an
+#     existing regular file (`ep1.mkv ep2.mkv` is two sources);
+#   • three or more (typically an unquoted glob): the last is the output only
+#     if it is an existing directory and every earlier argument is a file —
+#     `/rips/ep_*.mkv /out` keeps working, while `/rips/Show/S1D*` (a glob of
+#     directories) is no longer silently split into sources plus an output
+#     made of its last disc.
+# Anything else is ambiguous and is refused with a pointer to -O.
 SOURCE_ARGS=()
 
-if [[ $# -gt 1 ]]; then
-	# Multiple arguments - last one might be output directory
+if [[ -n "$OUTPUT_DIR_ARG" ]]; then
+	SOURCE_ARGS=("$@")
+elif [[ $# -eq 2 ]]; then
+	if [[ -f "$2" ]]; then
+		SOURCE_ARGS=("$@")
+	else
+		SOURCE_ARGS=("$1")
+		OUTPUT_DIR_ARG="$2"
+	fi
+elif [[ $# -gt 2 ]]; then
 	last_arg="${!#}"
-
-    # Check if last arg is an existing directory OR looks like a path (contains /),
-    # but NOT if it's an existing file. Without the file guard, an unquoted glob
-    # with no explicit output dir (transcode-monster.sh /rips/ep_*.mkv) would have
-    # its last matched episode reinterpreted as the output directory and dropped
-    # from the batch. A real output dir is either an existing directory or a path
-    # that doesn't yet exist — never an existing regular file.
-    if { [[ -d "$last_arg" ]] || [[ "$last_arg" == */* ]]; } && [[ ! -f "$last_arg" ]]; then
-	    # Last arg is output directory (or intended to be)
-	    OUTPUT_DIR_ARG="$last_arg"
-	    # All arguments except the last are source files/directory
-	    for ((i=1; i<$#; i=i+1)); do
-		    SOURCE_ARGS+=("${!i}")
-	    done
-    else
-	    # Last arg is not a path - all arguments are source
-	    SOURCE_ARGS=("$@")
-    fi
+	all_files=true
+	for ((i=1; i<$#; i=i+1)); do
+		[[ -f "${!i}" ]] || { all_files=false; break; }
+	done
+	if [[ -f "$last_arg" && "$all_files" == "true" ]]; then
+		SOURCE_ARGS=("$@")                       # all files, default output dir
+	elif [[ -d "$last_arg" && "$all_files" == "true" ]]; then
+		SOURCE_ARGS=("${@:1:$#-1}")
+		OUTPUT_DIR_ARG="$last_arg"
+	else
+		echo -e "${RED}Error: Can't tell which of these arguments is the output directory:${RESET}"
+		printf '  %s\n' "$@"
+		echo "Give it explicitly with -O DIR (every positional is then a source)."
+		exit 1
+	fi
 else
-	# Single arg - must be source
 	SOURCE_ARGS=("$@")
 fi
 
-# Override with -o if specified
 if [[ -n "$OUTPUT_DIR_ARG" ]]; then
 	OUTPUT_DIR="$OUTPUT_DIR_ARG"
 fi
+
+# A relative path that begins with '-' (reachable after `--`) would be read as
+# an option by dirname, basename, find and ffmpeg alike. Anchoring it with ./
+# once here makes every later use safe.
+for ((i=0; i<${#SOURCE_ARGS[@]}; i++)); do
+	[[ "${SOURCE_ARGS[i]}" == -* ]] && SOURCE_ARGS[i]="./${SOURCE_ARGS[i]}"
+done
+[[ "$OUTPUT_DIR" == -* ]] && OUTPUT_DIR="./$OUTPUT_DIR"
 
 # Initialize SOURCE_FILES array and SOURCE_DIR before normalize_source sets them
 SOURCE_FILES=()
@@ -3905,6 +4689,22 @@ if [[ ! -d "$SOURCE_DIR" ]]; then
 	exit 1
 fi
 
+# An explicit file list must be files. A directory in it (several directories
+# passed at once, or a directory glob) would otherwise be fed to ffprobe and
+# ffmpeg as if it were a video.
+if [[ "$BD_SOURCE" != "true" && ${#SOURCE_FILES[@]} -gt 0 ]]; then
+	bad_sources=()
+	for f in "${SOURCE_FILES[@]}"; do
+		[[ -f "$f" ]] || bad_sources+=("$f")
+	done
+	if [[ ${#bad_sources[@]} -gt 0 ]]; then
+		echo -e "${RED}Error: When several sources are given, each must be a video file. Not a file:${RESET}"
+		printf '  %s\n' "${bad_sources[@]}"
+		echo "Pass one directory at a time, or use -O DIR if one of these was meant as the output."
+		exit 1
+	fi
+fi
+
 # Determine if we're in file mode or directory mode
 FILE_MODE=false
 if [[ ${#SOURCE_FILES[@]} -gt 0 ]]; then
@@ -3921,6 +4721,14 @@ if [[ -z "$CONTENT_TYPE" ]]; then
 	if [[ "$BULK_MOVIES" == "true" ]]; then
 		# Bulk movies mode always processes as movies
 		CONTENT_TYPE="movie"
+	elif [[ "$BD_SOURCE" == "true" ]]; then
+		# A BDMV folder: one dominant title plus extras is a film; titles of
+		# similar length are a disc of episodes.
+		if [[ ${#SOURCE_FILES[@]} -eq 1 ]] || bd_looks_like_movie "${SOURCE_FILES[@]}"; then
+			CONTENT_TYPE="movie"
+		else
+			CONTENT_TYPE="series"
+		fi
 	elif [[ "$FILE_MODE" == true ]]; then
 		# File mode: detect based on number of files
 		if [[ ${#SOURCE_FILES[@]} -eq 1 ]]; then
@@ -3940,13 +4748,52 @@ if [[ "$BULK_MOVIES" == "true" && "$CONTENT_TYPE" == "series" ]]; then
 	exit 1
 fi
 
+# A Blu-ray folder in movie mode encodes its main feature: the longest title.
+# (The m2ts list is every title past BD_MIN_DURATION, extras included, and the
+# first one by name is rarely the film.) Seamless-branching discs, whose film
+# is spread across several m2ts files by a playlist, need a MakeMKV rip.
+if [[ "$CONTENT_TYPE" == "movie" && "$BD_SOURCE" == "true" && "$BULK_MOVIES" != "true" && ${#SOURCE_FILES[@]} -gt 1 ]]; then
+	bd_main=$(pick_longest_file "${SOURCE_FILES[@]}")
+	if [[ -z "$bd_main" ]]; then
+		echo -e "${RED}Error: Could not determine the main title of the Blu-ray${RESET}"
+		exit 1
+	fi
+	echo -e "${CYAN}Blu-ray: using the longest title, $(basename "$bd_main") ($(format_duration "$(get_video_duration "$bd_main")"))${RESET}"
+	SOURCE_FILES=("$bd_main")
+fi
+
 if [[ "$CONTENT_TYPE" == "movie" && ${#SOURCE_FILES[@]} -gt 1 && "$BULK_MOVIES" != "true" ]]; then
 	echo -e "${RED}Error: Multiple files specified for movie mode. Use --bulk-movies flag or specify a single file/directory.${RESET}"
 	exit 1
 fi
 
+# --target-size is a whole-file promise, which only means something for one
+# film per output file: "a size" has no obvious meaning across a season, and
+# chapter-split episodes would need their audio sizes prorated, which is
+# where the prediction stops being exact.
+if [[ -n "$TARGET_SIZE_BYTES" ]]; then
+	if [[ "$CONTENT_TYPE" != "movie" ]]; then
+		echo -e "${RED}Error: --target-size works in movie mode only (got $CONTENT_TYPE). Use --bitrate for series.${RESET}"
+		exit 1
+	fi
+	if [[ "$COPY_ONLY" == "true" ]]; then
+		echo -e "${RED}Error: --target-size needs an encode; --copy-only keeps the streams as they are.${RESET}"
+		exit 1
+	fi
+	if [[ -n "$VIDEO_BITRATE" ]]; then
+		echo -e "${RED}Error: --target-size and --bitrate both set the video rate; use one.${RESET}"
+		exit 1
+	fi
+fi
+
 if [[ -z "$CONTENT_NAME" ]]; then
-	if [[ "$FILE_MODE" == true ]]; then
+	if [[ "$BD_SOURCE" == "true" ]]; then
+		# m2ts files are named 00800.m2ts; the disc folder carries the title.
+		bd_root="$SOURCE_DIR"
+		[[ "$(basename "$bd_root")" =~ ^(BDMV|STREAM)$ ]] && bd_root=$(dirname "$bd_root")
+		[[ "$(basename "$bd_root")" == "BDMV" ]] && bd_root=$(dirname "$bd_root")
+		CONTENT_NAME=$(basename "$bd_root")
+	elif [[ "$FILE_MODE" == true ]]; then
 		# Extract name from first file's directory
 		CONTENT_NAME=$(extract_name "${SOURCE_FILES[0]}" "$CONTENT_TYPE")
 	else
@@ -3998,6 +4845,41 @@ if [[ ! -w "$OUTPUT_DIR" ]]; then
 	exit 1
 fi
 
+# Refuse to write into the tree being scanned. A directory-mode run rescans
+# its source on every run, and finished episodes named "Show - S01E01.mkv"
+# parse as real episodes: today only the "already exists, skip" check keeps a
+# rerun from re-encoding its own output, and -o disables that check. (File
+# mode scans nothing, so writing next to an explicitly named file is fine; the
+# per-file guard below still stops an output from replacing its own source.)
+if [[ "$FILE_MODE" != true ]]; then
+	src_real=$(realpath -m -- "$SOURCE_DIR")
+	out_real=$(realpath -m -- "$OUTPUT_DIR")
+	if [[ "$out_real/" == "$src_real/"* ]]; then
+		echo -e "${RED}Error: Output directory is the source directory or inside it:${RESET}"
+		echo "  source: $src_real"
+		echo "  output: $out_real"
+		echo "Choose an output directory outside the source tree."
+		exit 1
+	fi
+fi
+
+# Would this output overwrite the file it is made from? (An output name equal
+# to the source path — e.g. a movie already named "Title.mkv" in the output
+# dir — would otherwise be replaced by its own encode under -o.)
+output_is_source() {
+	[[ "$(realpath -m -- "$1")" == "$(realpath -m -- "$2")" ]]
+}
+
+# Query the GPU once, up front, in this shell (the encoder choice runs in
+# subshells that can only read the result).
+if [[ "$COPY_ONLY" != "true" && ( "$VIDEO_CODEC" == "auto" || "$VIDEO_CODEC" == "hevc_vaapi" ) ]]; then
+	load_vainfo
+	if [[ -z "$VAINFO_OUTPUT" ]]; then
+		echo -e "${YELLOW}Note: vainfo found no VAAPI encoder on ${VAAPI_DEVICE} (or isn't installed) — encoding in software${RESET}"
+		[[ "$VIDEO_CODEC" == "hevc_vaapi" ]] && echo -e "${YELLOW}      (VIDEO_CODEC=hevc_vaapi is set explicitly, so hardware will be attempted anyway)${RESET}"
+	fi
+fi
+
 echo -e "${BLUE}════════════════════════════════════════════${RESET}"
 echo -e "${BOLDBLUE}Transcode Monster v${SCRIPT_VERSION}${RESET}"
 echo -e "${BLUE}════════════════════════════════════════════${RESET}"
@@ -4011,7 +4893,13 @@ echo -e "${BOLD}Name:${RESET}         $CONTENT_NAME"
 if [[ "$COPY_ONLY" == "true" ]]; then
 	echo -e "${BOLD}Mode:${RESET}         ${BOLDGREEN}COPY-ONLY (remux, no re-encode)${RESET}"
 else
-	echo -e "${BOLD}Quality:${RESET}      $QUALITY (CQP)"
+	if [[ -n "$TARGET_SIZE_BYTES" ]]; then
+		echo -e "${BOLD}Target size:${RESET}  $TARGET_SIZE_ARG ($TARGET_SIZE_BYTES bytes; two-pass on libx265, best effort on hevc_vaapi)"
+	elif [[ -n "$VIDEO_BITRATE" ]]; then
+		echo -e "${BOLD}Bitrate:${RESET}      $VIDEO_BITRATE average (two-pass on libx265, VBR on hevc_vaapi)"
+	else
+		echo -e "${BOLD}Quality:${RESET}      $QUALITY (CQP)"
+	fi
 	echo -e "${BOLD}Codec:${RESET}        $VIDEO_CODEC"
 	echo -e "${BOLD}Crop:${RESET}         $DETECT_CROP"
 	echo -e "${BOLD}Deinterlace:${RESET}  $DETECT_INTERLACING"
@@ -4067,11 +4955,10 @@ if [[ "$CONTENT_TYPE" == "movie" ]]; then
 		max_duration=0
 		max_file=""
 		for file in "${video_files[@]}"; do
-			# || true: a single unreadable/corrupt file should be skipped
-			# (its duration stays empty and fails the numeric test below),
-			# not abort selection of the longest file under set -e.
-			duration=$(ffprobe -v quiet -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$file" 2>/dev/null || true)
-			duration=${duration//,/}
+			# An unreadable/corrupt file has no duration and fails the numeric
+			# test below, so it's skipped rather than aborting the selection.
+			probe_cache_load "$file"
+			duration=$(get_duration "$file")
 			if [[ "$duration" =~ ^[0-9]+\.?[0-9]*$ ]] && (( $(echo "$duration > $max_duration" | bc -l) )); then
 				max_duration="$duration"
 				max_file="$file"
@@ -4105,6 +4992,13 @@ if [[ "$CONTENT_TYPE" == "movie" ]]; then
 
 		output_file="${OUTPUT_DIR%/}/${movie_name}.mkv"
 
+		if output_is_source "$output_file" "$video_file"; then
+			echo -e "${RED}Output would replace its own source: $output_file${RESET}"
+			echo "Skipping — choose a different output directory or name (-n)."
+			echo ""
+			continue
+		fi
+
 		if [[ -f "$output_file" && "$OVERWRITE" != "true" ]]; then
 			echo -e "${YELLOW}Output file already exists: $output_file${RESET}"
 			echo "Skipping: $(basename "$video_file")"
@@ -4115,7 +5009,8 @@ if [[ "$CONTENT_TYPE" == "movie" ]]; then
 		echo -e "${BOLD}Processing:${RESET} $video_file"
 		echo -e "${BOLD}Output:${RESET} $output_file"
 
-		src_duration=$(ffprobe -v quiet -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$video_file" 2>/dev/null || true)
+		probe_cache_load "$video_file"
+		src_duration=$(get_duration "$video_file")
 		echo -e "${BOLD}Duration:${RESET}    $(format_duration "$src_duration")"
 
 		# Dry run: build against the real output name purely for display, print the
@@ -4126,7 +5021,7 @@ if [[ "$CONTENT_TYPE" == "movie" ]]; then
 			echo ""
 			echo -e "${CYAN}Command that would be executed:${RESET}"
 			echo ""
-			printf '%q ' "${FFMPEG_CMD[@]}"; echo
+			print_built_command
 			echo ""
 			continue
 		fi
@@ -4140,25 +5035,16 @@ if [[ "$CONTENT_TYPE" == "movie" ]]; then
 		else
 			CURRENT_OPERATION="Detecting video properties"
 
-			# Detect bit depth and height for informational output
-			bit_depth=$(detect_bit_depth "$video_file")
-			height=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=height -of csv=p=0 "$video_file" || true)
-			height=${height//,/}
-
-			# Adjust bit depth based on user preferences
-			if [[ "$DOWNGRADE_12BIT_TO_10BIT" == "true" && "$bit_depth" == "12" ]]; then
-				bit_depth="10"
-			fi
-			if [[ "$UPGRADE_8BIT_TO_10BIT" == "true" && "$bit_depth" == "8" ]]; then
-				bit_depth="10"
-			fi
+			# Bit depth (after upgrade/downgrade) and height for informational output
+			bit_depth=$(target_bit_depth "$video_file")
+			height=$(probe_value "$video_file" v:0 height)
 
 			# Determine encoder for informational output
 			actual_codec=""
 			if [[ "$VIDEO_CODEC" == "auto" ]]; then
 				actual_codec=$(should_use_software_encoder "$video_file")
 				if [[ "$actual_codec" == "libx265" ]]; then
-					echo "Using libx265 (software) - content characteristics require software encoding"
+					echo "Using libx265 (software) - the GPU can't encode this source"
 				else
 					echo "Using hevc_vaapi (hardware) - fast encoding with good quality"
 				fi
@@ -4191,8 +5077,9 @@ if [[ "$CONTENT_TYPE" == "movie" ]]; then
 		# Build the ffmpeg command (populates FFMPEG_CMD), targeting the scratch file
 		build_ffmpeg_command "$video_file" "$tmp_output"
 
-		# Execute the ffmpeg command (array form, no eval — paths pass through literally)
-		"${FFMPEG_CMD[@]}"
+		# Execute (array form, no eval — paths pass through literally), with
+		# the same one-shot software retry the series path gets.
+		run_ffmpeg_with_fallback "$video_file" "$tmp_output"
 
 		# Success — promote the scratch file to the final name atomically
 		mv -f "$tmp_output" "$output_file"
@@ -4202,6 +5089,16 @@ if [[ "$CONTENT_TYPE" == "movie" ]]; then
 		CURRENT_FILE=""
 
 		echo -e "${BOLDGREEN}Complete: $output_file${RESET}"
+		if [[ -n "$TARGET_SIZE_BYTES" ]]; then
+			actual_bytes=$(stat -c %s "$output_file" 2>/dev/null || echo 0)
+			pct=$(printf '%.1f' "$(echo "$actual_bytes * 100 / $TARGET_SIZE_BYTES" | bc -l)")
+			if [[ $actual_bytes -gt $TARGET_SIZE_BYTES ]]; then
+				echo -e "${YELLOW}Size: ${actual_bytes} bytes — ${pct}% of the ${TARGET_SIZE_ARG} target, OVER by $(( (actual_bytes - TARGET_SIZE_BYTES) / 1048576 )) MiB${RESET}"
+				echo -e "${YELLOW}      Re-run with --codec libx265 for a two-pass encode that hits the size.${RESET}"
+			else
+				echo -e "${GREEN}Size: ${actual_bytes} bytes — ${pct}% of the ${TARGET_SIZE_ARG} target${RESET}"
+			fi
+		fi
 		echo ""
 	done
 
@@ -4248,209 +5145,116 @@ else
 				    continue
 			    fi
 			    echo "Processing: $(basename "$source_file")"
-
-		# Check if this file should be split by chapters
-		should_split=$(should_split_by_chapters "$source_file" "$CONTENT_TYPE")
-
-		if [[ "$should_split" == "true" ]]; then
-			# Determine chapters per episode
-			chapters_per_ep=""
-			if [[ "$CHAPTERS_PER_EPISODE" == "auto" ]]; then
-				chapters_per_ep=$(detect_chapters_per_episode "$source_file")
-				echo "  Auto-detected $chapters_per_ep chapter(s) per episode"
-			else
-				chapters_per_ep="$CHAPTERS_PER_EPISODE"
-				echo "  Using $chapters_per_ep chapter(s) per episode (manual override)"
-			fi
-
-		    # Get chapter count
-		    chapter_count=$(ffprobe -v quiet -show_chapters "$source_file" 2>/dev/null | grep -c "^\[CHAPTER\]" || true)
-		    # Ceiling division so a short final episode (indivisible remainder,
-		    # e.g. a finale with fewer chapters) gets its own episode instead of
-		    # being silently dropped by integer truncation.
-		    episode_count=$(( (chapter_count + chapters_per_ep - 1) / chapters_per_ep ))
-		    echo "  File has $chapter_count chapters - will split into $episode_count episodes"
-		    src_duration=$(ffprobe -v quiet -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$source_file" 2>/dev/null || true)
-		    echo "  Source duration: $(format_duration "$src_duration")"
-
-		    # Extract disc number from directory name
-		    file_dir=$(dirname "$source_file")
-		    file_dir_base=$(basename "$file_dir")
-		    file_disc_num=0
-		    if [[ "$file_dir_base" =~ [Dd]([0-9]+) ]]; then
-			    file_disc_num=$((10#${BASH_REMATCH[1]}))
-		    fi
-
-		    # Add each episode (group of chapters)
-		    for ((ep=0; ep<episode_count; ep=ep+1)); do
-			    start_chapter=$((ep * chapters_per_ep))
-			    end_chapter=$((start_chapter + chapters_per_ep - 1))
-			    # Final episode absorbs any leftover chapters (short last episode)
-			    (( end_chapter > chapter_count - 1 )) && end_chapter=$((chapter_count - 1))
-			    ep_num=$((ep + 1))
-			    # Store: disc_num|disc_dir|episode_num|source_file|start_chapter|end_chapter
-			    episode_files+=("$file_disc_num|$file_dir|$ep_num|$source_file|$start_chapter|$end_chapter")
+			    file_dir=$(dirname "$source_file")
+			    collect_episode_file "$source_file" "$(disc_from_path "$(basename "$file_dir")")" "$file_dir"
 		    done
 	    else
-		    # Regular file - parse episode number from filename
-		    ep_num=$(get_episode_num "$(basename "$source_file")")
-
-		    # Extract disc number from directory name
-		    file_dir=$(dirname "$source_file")
-		    file_dir_base=$(basename "$file_dir")
-		    file_disc_num=0
-		    if [[ "$file_dir_base" =~ [Dd]([0-9]+) ]]; then
-			    file_disc_num=$((10#${BASH_REMATCH[1]}))
-		    fi
-
-		    if [[ "$ep_num" != "UNKNOWN" ]]; then
-			    # Store with chapter markers as -1 to indicate whole file
-			    episode_files+=("$file_disc_num|$file_dir|$ep_num|$source_file|-1|-1")
-		    else
-			    # Store with UNKNOWN marker; resolved by resolve_unknown_episodes() after collection
-			    episode_files+=("$file_disc_num|$file_dir|UNKNOWN|$source_file|-1|-1")
-		    fi
-		fi
-	done
-else
-	# Directory mode: gather this season's disc/segment subdirectories. Match by
-	# parsed season (robust to zero-padding — S01D1, S1D1, "Season 1" all work)
-	# instead of a literal glob, and read each disc number from its name.
-	disc_dirs=()
-	max_explicit_disc=0
-	shopt -s nullglob nocaseglob
-	for dir in "$SOURCE_DIR"/*/; do
-		dir="${dir%/}"
-		[[ -d "$dir" ]] || continue
-		dir_basename=$(basename "$dir")
-		if [[ "$(season_from_path "$dir_basename")" == "$SEASON_NUM" ]]; then
-			disc_dirs+=("$dir")
-			if [[ "$dir_basename" =~ [Dd]([0-9]+) ]]; then
-				disc_num=$((10#${BASH_REMATCH[1]}))
-				[[ $disc_num -gt $max_explicit_disc ]] && max_explicit_disc=$disc_num
-			fi
-		fi
-	done
-	shopt -u nullglob nocaseglob
-
-	# If we found explicit discs, look for implicit continuation (_D# without S# prefix)
-	if [[ $max_explicit_disc -gt 0 ]]; then
-		shopt -s nullglob nocaseglob
-		all_dirs=("$SOURCE_DIR"/*[Dd][0-9]*)
-		shopt -u nullglob nocaseglob
-
-		for dir in "${all_dirs[@]}"; do
-			dir_basename=$(basename "$dir")
-			# Match _D# pattern but NOT S#D# pattern
-			if [[ "$dir_basename" =~ _[Dd]([0-9]+)$ ]]; then
-				# Capture the disc number before the next regex check overwrites BASH_REMATCH
-				captured_disc_num="${BASH_REMATCH[1]}"
-				# Check that it's NOT an explicit S#D# directory
-				if [[ ! "$dir_basename" =~ [Ss][0-9]+[^0-9]*[Dd][0-9]+ ]]; then
-					disc_num=$((10#$captured_disc_num))
-					# Include if disc number continues from explicit discs
-					if [[ $disc_num -gt $max_explicit_disc ]]; then
-						disc_dirs+=("$dir")
-						echo -e "${CYAN}  Detected continuation disc: $(basename "$dir") (part of season $SEASON_NUM)${RESET}"
-					fi
-				fi
-			fi
-		done
-	fi
-
-	if [[ ${#disc_dirs[@]} -eq 0 ]]; then
-		# No S#D# subdirectories found - check if files are directly in the source directory
-		direct_video_files=()
-		find_video_files "$SOURCE_DIR" direct_video_files
-
-		if [[ ${#direct_video_files[@]} -gt 0 ]]; then
-			# Files are directly in the source directory (single-disc series)
-			echo -e "${CYAN}Processing ${#direct_video_files[@]} file(s) directly from source directory${RESET}"
-			disc_dirs=("$SOURCE_DIR")
-		else
-			echo -e "${YELLOW}Warning: No disc directories found for season $SEASON_NUM (e.g., *S${SEASON_NUM}*D* or S${SEASON_NUM}D*) and no video files in source directory${RESET}"
-			echo -e "${YELLOW}Supported formats: $INPUT_VIDEO_EXTENSIONS${RESET}"
-			echo ""
-			continue
-		fi
-	else
-		echo -e "${CYAN}Processing ${#disc_dirs[@]} disc(s)/directory(ies) for season $SEASON_NUM${RESET}"
-	fi
-
-	    # Collect episodes
-	    for disc_dir in "${disc_dirs[@]}"; do
-		    echo "Scanning: $disc_dir"
-
-		    # Extract disc number from directory name
-		    disc_dir_base=$(basename "$disc_dir")
-		    disc_number=0
-		    if [[ "$disc_dir_base" =~ [Dd]([0-9]+) ]]; then
-			    disc_number=$((10#${BASH_REMATCH[1]}))
-		    fi
-
-		    video_files=()
-		    find_video_files "$disc_dir" video_files
-
-		    if [[ ${#video_files[@]} -eq 0 ]]; then
-			    echo -e "${YELLOW}  Warning: No video files found${RESET}"
-			    continue
-		    fi
-
-		    echo "  Found ${#video_files[@]} file(s)"
-
-		    for source_file in "${video_files[@]}"; do
-			    # Skip files whose own season tag puts them in a different
-			    # season than the one we're processing (lets a flat or mixed
-			    # directory hold multiple seasons without cross-contamination).
-			    if [[ "$(get_effective_season "$source_file" "$disc_dir" "$SEASON_NUM" "$ctx_fallback_ok")" != "$SEASON_NUM" ]]; then
-				    continue
-			    fi
-			    # Check if this file should be split by chapters
-			    should_split=$(should_split_by_chapters "$source_file" "$CONTENT_TYPE")
-
-			    if [[ "$should_split" == "true" ]]; then
-				    # Determine chapters per episode
-				    chapters_per_ep=""
-				    if [[ "$CHAPTERS_PER_EPISODE" == "auto" ]]; then
-					    chapters_per_ep=$(detect_chapters_per_episode "$source_file")
-					    echo "  Auto-detected $chapters_per_ep chapter(s) per episode"
-				    else
-					    chapters_per_ep="$CHAPTERS_PER_EPISODE"
-					    echo "  Using $chapters_per_ep chapter(s) per episode (manual override)"
+		    # Directory mode: gather this season's disc/segment directories.
+		    # Matched by parsed season (robust to zero-padding — S01D1, S1D1,
+		    # "Season 1" all work) instead of a literal glob. A season folder
+		    # that holds its discs as subfolders (Season 1/Disc 1/) contributes
+		    # those; a bare "Disc N" folder directly under the source belongs to
+		    # the season the source itself is (the user pointed at Season 1/).
+		    disc_dirs=()
+		    max_explicit_disc=0
+		    src_season=$(extract_season "$SOURCE_DIR")
+		    shopt -s nullglob nocaseglob
+		    for dir in "$SOURCE_DIR"/*/; do
+			    dir="${dir%/}"
+			    [[ -d "$dir" ]] || continue
+			    dir_basename=$(basename "$dir")
+			    dir_season=$(season_from_path "$dir_basename")
+			    if [[ "$dir_season" == "$SEASON_NUM" ]]; then
+				    added_sub=false
+				    if ! dir_has_video "$dir"; then
+					    for sub in "$dir"/*/; do
+						    sub="${sub%/}"
+						    if [[ -d "$sub" ]] && dir_has_video "$sub"; then
+							    disc_dirs+=("$sub")
+							    added_sub=true
+						    fi
+					    done
 				    fi
-
-			# Get chapter count
-			chapter_count=$(ffprobe -v quiet -show_chapters "$source_file" 2>/dev/null | grep -c "^\[CHAPTER\]" || true)
-			# Ceiling division so a short final episode (indivisible remainder)
-			# gets its own episode instead of being dropped by truncation.
-			episode_count=$(( (chapter_count + chapters_per_ep - 1) / chapters_per_ep ))
-			echo "  File has $chapter_count chapters - will split into $episode_count episodes"
-			src_duration=$(ffprobe -v quiet -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$source_file" 2>/dev/null || true)
-			echo "  Source duration: $(format_duration "$src_duration")"
-
-			# Add each episode (group of chapters)
-			for ((ep=0; ep<episode_count; ep=ep+1)); do
-				start_chapter=$((ep * chapters_per_ep))
-				end_chapter=$((start_chapter + chapters_per_ep - 1))
-				# Final episode absorbs any leftover chapters (short last episode)
-				(( end_chapter > chapter_count - 1 )) && end_chapter=$((chapter_count - 1))
-				ep_num=$((ep + 1))
-				# Store: disc_num|disc_dir|episode_num|source_file|start_chapter|end_chapter
-				episode_files+=("$disc_number|$disc_dir|$ep_num|$source_file|$start_chapter|$end_chapter")
-			done
-		else
-			# Regular file - parse episode number from filename
-			ep_num=$(get_episode_num "$(basename "$source_file")")
-			if [[ "$ep_num" != "UNKNOWN" ]]; then
-				# Store: disc_num|disc_dir|episode_num|source_file|start_chapter|end_chapter
-				episode_files+=("$disc_number|$disc_dir|$ep_num|$source_file|-1|-1")
-			else
-				# Store with UNKNOWN marker; resolved by resolve_unknown_episodes() after collection
-				episode_files+=("$disc_number|$disc_dir|UNKNOWN|$source_file|-1|-1")
-			fi
+				    # (A season folder with no videos anywhere is still listed, so
+				    # the scan below names it in its "No video files" warning.)
+				    [[ "$added_sub" == "true" ]] || disc_dirs+=("$dir")
+				    disc_num=$(disc_from_path "$dir_basename")
+				    [[ $disc_num -gt $max_explicit_disc ]] && max_explicit_disc=$disc_num
+			    elif [[ "$dir_season" == "UNKNOWN" && "$src_season" == "$SEASON_NUM" ]] && is_bare_disc_dir "$dir_basename"; then
+				    disc_dirs+=("$dir")
 			    fi
 		    done
-	    done
+		    shopt -u nullglob nocaseglob
+
+		    # If we found explicit discs, look for implicit continuation (_D# without S# prefix)
+		    if [[ $max_explicit_disc -gt 0 ]]; then
+			    shopt -s nullglob nocaseglob
+			    all_dirs=("$SOURCE_DIR"/*[Dd][0-9]*)
+			    shopt -u nullglob nocaseglob
+
+			    for dir in "${all_dirs[@]}"; do
+				    dir_basename=$(basename "$dir")
+				    # Match _D# pattern but NOT S#D# pattern
+				    if [[ "$dir_basename" =~ _[Dd]([0-9]+)$ ]]; then
+					    # Capture the disc number before the next regex check overwrites BASH_REMATCH
+					    captured_disc_num="${BASH_REMATCH[1]}"
+					    # Check that it's NOT an explicit S#D# directory
+					    if [[ ! "$dir_basename" =~ [Ss][0-9]+[^0-9]*[Dd][0-9]+ ]]; then
+						    disc_num=$((10#$captured_disc_num))
+						    # Include if disc number continues from explicit discs
+						    if [[ $disc_num -gt $max_explicit_disc ]]; then
+							    disc_dirs+=("$dir")
+							    echo -e "${CYAN}  Detected continuation disc: $(basename "$dir") (part of season $SEASON_NUM)${RESET}"
+						    fi
+					    fi
+				    fi
+			    done
+		    fi
+
+		    if [[ ${#disc_dirs[@]} -eq 0 ]]; then
+			    # No disc directories found - check if files are directly in the source directory
+			    direct_video_files=()
+			    find_video_files "$SOURCE_DIR" direct_video_files
+
+			    if [[ ${#direct_video_files[@]} -gt 0 ]]; then
+				    # Files are directly in the source directory (single-disc series)
+				    echo -e "${CYAN}Processing ${#direct_video_files[@]} file(s) directly from source directory${RESET}"
+				    disc_dirs=("$SOURCE_DIR")
+			    else
+				    echo -e "${YELLOW}Warning: No disc directories found for season $SEASON_NUM (e.g. S${SEASON_NUM}D1/, \"Season ${SEASON_NUM}/Disc 1/\") and no video files in source directory${RESET}"
+				    echo -e "${YELLOW}Supported formats: $INPUT_VIDEO_EXTENSIONS${RESET}"
+				    echo ""
+				    continue
+			    fi
+		    else
+			    echo -e "${CYAN}Processing ${#disc_dirs[@]} disc(s)/directory(ies) for season $SEASON_NUM${RESET}"
+		    fi
+
+		    # Collect episodes
+		    for disc_dir in "${disc_dirs[@]}"; do
+			    echo "Scanning: $disc_dir"
+			    disc_number=$(disc_from_path "$(basename "$disc_dir")")
+
+			    video_files=()
+			    find_video_files "$disc_dir" video_files
+
+			    if [[ ${#video_files[@]} -eq 0 ]]; then
+				    echo -e "${YELLOW}  Warning: No video files found${RESET}"
+				    continue
+			    fi
+
+			    echo "  Found ${#video_files[@]} file(s)"
+
+			    for source_file in "${video_files[@]}"; do
+				    # Skip files whose own season tag puts them in a different
+				    # season than the one we're processing (lets a flat or mixed
+				    # directory hold multiple seasons without cross-contamination).
+				    if [[ "$(get_effective_season "$source_file" "$disc_dir" "$SEASON_NUM" "$ctx_fallback_ok")" != "$SEASON_NUM" ]]; then
+					    continue
+				    fi
+				    collect_episode_file "$source_file" "$disc_number" "$disc_dir"
+			    done
+		    done
 	    fi
 
 	    # Resolve any UNKNOWN episode numbers using alphabetical fallback
@@ -4461,6 +5265,7 @@ else
 		    echo ""
 		    continue
 	    fi
+	    EPISODES_FOUND=$((EPISODES_FOUND + ${#episode_files[@]}))
 
 	# Sort episodes: first by disc number, then by episode number within disc
 	readarray -t sorted_files < <(
@@ -4518,70 +5323,60 @@ else
 	echo ""
 
 	if [[ "$DRY_RUN" == true ]]; then
+		# Same labels and the same --episode filter as a real run (an OVA is
+		# never "episode N", so --episode excludes OVAs). The example command
+		# is built for the first episode that would actually be processed.
 		ep_index=1
+		example_line="" example_label=""
 		for sorted_line in "${sorted_files[@]}"; do
 			IFS='|' read -r disc_num disc_path parsed_ep_num source_file start_ch end_ch <<< "$sorted_line"
 			if [[ "$parsed_ep_num" -lt 0 ]]; then
+				[[ -n "$EPISODE_NUM" ]] && continue
 				ova_num=$((parsed_ep_num + 1000))
 				episode_num="OVA $(printf "%02d" $ova_num)"
 			else
 				if [[ "$season_label_by_parsed" == "true" ]]; then epn=$parsed_ep_num; else epn=$ep_index; fi
+				ep_index=$((ep_index + 1))
+				if [[ -n "$EPISODE_NUM" && "$epn" -ne "$EPISODE_NUM" ]]; then
+					continue
+				fi
 				episode_num="S$(printf "%02d" $SEASON_NUM)E$(printf "%02d" $epn)"
 			fi
 			output_file="${OUTPUT_DIR%/}/${CONTENT_NAME} - ${episode_num}.mkv"
 			if [[ "$start_ch" == "-1" ]]; then
 				echo -e "${YELLOW}[DRY RUN] Would transcode: $(basename "$source_file") -> $(basename "$output_file")${RESET}"
+			elif [[ "$start_ch" == "$end_ch" ]]; then
+				echo -e "${YELLOW}[DRY RUN] Would transcode: $(basename "$source_file") [Chapter $((start_ch + 1))] -> $(basename "$output_file")${RESET}"
 			else
-				if [[ "$start_ch" == "$end_ch" ]]; then
-					echo -e "${YELLOW}[DRY RUN] Would transcode: $(basename "$source_file") [Chapter $((start_ch + 1))] -> $(basename "$output_file")${RESET}"
-				else
-					echo -e "${YELLOW}[DRY RUN] Would transcode: $(basename "$source_file") [Chapters $((start_ch + 1))-$((end_ch + 1))] -> $(basename "$output_file")${RESET}"
-				fi
+				echo -e "${YELLOW}[DRY RUN] Would transcode: $(basename "$source_file") [Chapters $((start_ch + 1))-$((end_ch + 1))] -> $(basename "$output_file")${RESET}"
 			fi
-			[[ "$parsed_ep_num" -ge 0 ]] && ep_index=$((ep_index + 1))
+			if [[ -z "$example_line" ]]; then
+				example_line="$sorted_line"; example_label="$episode_num"
+			fi
 		done
 		echo ""
 
-	    # Show command for first episode as an example
-	    echo -e "${CYAN}Example command for first episode:${RESET}"
-	    IFS='|' read -r disc_num disc_path parsed_ep_num source_file start_ch end_ch <<< "${sorted_files[0]}"
-	    if [[ "$parsed_ep_num" -lt 0 ]]; then
-		    ova_num=$((parsed_ep_num + 1000))
-		    episode_num="OVA $(printf "%02d" $ova_num)"
-	    else
-		    if [[ "$season_label_by_parsed" == "true" ]]; then epn=$parsed_ep_num; else epn=1; fi
-		    episode_num="S$(printf "%02d" $SEASON_NUM)E$(printf "%02d" $epn)"
-	    fi
-	    output_file="${OUTPUT_DIR%/}/${CONTENT_NAME} - ${episode_num}.mkv"
+		if [[ -z "$example_line" ]]; then
+			echo -e "${YELLOW}No episode in season $SEASON_NUM matches --episode $EPISODE_NUM${RESET}"
+			echo ""
+			continue
+		fi
 
-	    # Build input options for chapter extraction if needed
-	    input_opts=""
-	    if [[ "$start_ch" != "-1" ]]; then
-		    readarray -t chapter_times < <(get_chapter_times "$source_file")
-		    start_time="${chapter_times[$start_ch]}"
-		    start_time=$(echo "$start_time" | tr -d '[:space:]')
+		# Show the command for the first selected episode as an example
+		echo -e "${CYAN}Example command for ${example_label}:${RESET}"
+		IFS='|' read -r disc_num disc_path parsed_ep_num source_file start_ch end_ch <<< "$example_line"
+		output_file="${OUTPUT_DIR%/}/${CONTENT_NAME} - ${example_label}.mkv"
+		input_opts=""
+		if [[ "$start_ch" != "-1" ]]; then
+			input_opts=$(chapter_input_opts "$source_file" "$start_ch" "$end_ch") || input_opts=""
+		fi
 
-		    if [[ "$start_time" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-			    end_time=""
-			    if [[ $((end_ch + 1)) -lt ${#chapter_times[@]} ]]; then
-				    end_time="${chapter_times[$((end_ch + 1))]}"
-				    end_time=$(echo "$end_time" | tr -d '[:space:]')
-			    fi
+		build_ffmpeg_command "$source_file" "$output_file" "$input_opts"
+		echo ""
+		print_built_command
+		echo ""
 
-			    input_opts="-ss $start_time"
-			    if [[ -n "$end_time" ]] && [[ "$end_time" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-				    duration=$(echo "$end_time - $start_time" | bc)
-				    input_opts="$input_opts -t $duration"
-			    fi
-		    fi
-	    fi
-
-	    build_ffmpeg_command "$source_file" "$output_file" "$input_opts"
-	    echo ""
-	    printf '%q ' "${FFMPEG_CMD[@]}"; echo
-	    echo ""
-
-	    continue
+		continue
 	fi
 
 	# Process episodes
@@ -4590,7 +5385,10 @@ else
 		IFS='|' read -r disc_num disc_path parsed_ep_num source_file start_ch end_ch <<< "$sorted_line"
 
 		if [[ "$parsed_ep_num" -lt 0 ]]; then
-			# OVA episode — always process, label as OVA NN, does not consume ep_index
+			# OVA episode — labeled OVA NN, does not consume ep_index. An OVA is
+			# never "episode N", so a --episode run (testing one episode first)
+			# leaves OVAs alone instead of encoding all of them too.
+			[[ -n "$EPISODE_NUM" ]] && continue
 			ova_num=$((parsed_ep_num + 1000))
 			episode_num="OVA $(printf "%02d" $ova_num)"
 		else
@@ -4605,6 +5403,12 @@ else
 		fi
 		output_file="${OUTPUT_DIR%/}/${CONTENT_NAME} - ${episode_num}.mkv"
 
+		if output_is_source "$output_file" "$source_file"; then
+			echo -e "${RED}[$ep_index/${#sorted_files[@]}] Skipping: output would replace its own source ($(basename "$output_file"))${RESET}"
+			[[ "$parsed_ep_num" -ge 0 ]] && ep_index=$((ep_index + 1))
+			continue
+		fi
+
 		if [[ -f "$output_file" && "$OVERWRITE" != "true" ]]; then
 			echo -e "${YELLOW}[$ep_index/${#sorted_files[@]}] Skipping: $(basename "$output_file") (already exists)${RESET}"
 			[[ "$parsed_ep_num" -ge 0 ]] && ep_index=$((ep_index + 1))
@@ -4613,187 +5417,129 @@ else
 
 		if [[ "$start_ch" == "-1" ]]; then
 			echo -e "${BOLD}[$ep_index/${#sorted_files[@]}] Processing: $(basename "$source_file")${RESET}"
+		elif [[ "$start_ch" == "$end_ch" ]]; then
+			echo -e "${BOLD}[$ep_index/${#sorted_files[@]}] Processing: $(basename "$source_file") [Chapter $((start_ch + 1))]${RESET}"
 		else
-			if [[ "$start_ch" == "$end_ch" ]]; then
-				echo -e "${BOLD}[$ep_index/${#sorted_files[@]}] Processing: $(basename "$source_file") [Chapter $((start_ch + 1))]${RESET}"
-			else
-				echo -e "${BOLD}[$ep_index/${#sorted_files[@]}] Processing: $(basename "$source_file") [Chapters $((start_ch + 1))-$((end_ch + 1))]${RESET}"
-			fi
+			echo -e "${BOLD}[$ep_index/${#sorted_files[@]}] Processing: $(basename "$source_file") [Chapters $((start_ch + 1))-$((end_ch + 1))]${RESET}"
 		fi
 		echo "    Output: $(basename "$output_file")"
 
 		CURRENT_FILE="$source_file"
 		CURRENT_OPERATION="Building chapter extraction parameters"
+		probe_cache_load "$source_file"
 
-	    # Build input options for chapter extraction
-	    input_opts=""
-	    if [[ "$start_ch" != "-1" ]]; then
-		    # Get all chapter times as an array
-		    readarray -t chapter_times < <(get_chapter_times "$source_file")
-		    start_time="${chapter_times[$start_ch]}"
-		    end_time=""
-
-		# Clean the start time (remove any whitespace)
-		start_time=$(echo "$start_time" | tr -d '[:space:]')
-
-		# Validate start_time is a number
-		if ! [[ "$start_time" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-			echo "    ERROR: Invalid chapter start time: $start_time"
-			[[ "$parsed_ep_num" -ge 0 ]] && ep_index=$((ep_index + 1))
-			continue
+		# Build input options for chapter extraction
+		input_opts=""
+		if [[ "$start_ch" != "-1" ]]; then
+			if ! input_opts=$(chapter_input_opts "$source_file" "$start_ch" "$end_ch"); then
+				echo "    ERROR: Invalid chapter start time for chapter $((start_ch + 1))"
+				[[ "$parsed_ep_num" -ge 0 ]] && ep_index=$((ep_index + 1))
+				continue
+			fi
+			echo "    Extracting chapters: ${input_opts}"
 		fi
 
-		# End time is the start of the chapter after our range
-		if [[ $((end_ch + 1)) -lt ${#chapter_times[@]} ]]; then
-			end_time="${chapter_times[$((end_ch + 1))]}"
-			end_time=$(echo "$end_time" | tr -d '[:space:]')
-		fi
-
-		input_opts="-ss $start_time"
-		if [[ -n "$end_time" ]] && [[ "$end_time" =~ ^[0-9]+\.?[0-9]*$ ]]; then
-			duration=$(echo "$end_time - $start_time" | bc)
-			input_opts="$input_opts -t $duration"
-			echo "    Extracting chapters: start=${start_time}s, duration=${duration}s"
+		if [[ "$COPY_ONLY" == "true" ]]; then
+			CURRENT_OPERATION="Remuxing"
+			echo "    Remuxing (stream copy, no re-encode)"
 		else
-			echo "    Extracting chapters: start=${start_time}s, duration=remainder"
+			CURRENT_OPERATION="Detecting video properties"
+
+			# Bit depth after upgrade/downgrade
+			bit_depth=$(target_bit_depth "$source_file")
+
+			# Choose encoder based on video characteristics
+			actual_codec=""
+			if [[ "$VIDEO_CODEC" == "auto" ]]; then
+				actual_codec=$(should_use_software_encoder "$source_file")
+			else
+				actual_codec="$VIDEO_CODEC"
+			fi
+
+			echo "    Bit depth: ${bit_depth}-bit, Encoder: $actual_codec, Profile: $(get_vaapi_profile "$bit_depth")"
 		fi
-	    fi
 
-	    if [[ "$COPY_ONLY" == "true" ]]; then
-		    CURRENT_OPERATION="Remuxing"
-		    echo "    Remuxing (stream copy, no re-encode)"
-	    else
-		    CURRENT_OPERATION="Detecting video properties"
+		CURRENT_OPERATION="Analyzing audio and subtitles"
 
-		    # Detect bit depth and height
-		    bit_depth=$(detect_bit_depth "$source_file")
-		    height=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=height -of csv=p=0 "$source_file" 2>/dev/null || true)
-		    height=${height//,/}
+		# Get audio track info for display
+		preferred_audio_lang=""
+		if [[ "$PREFER_ORIGINAL" == "true" && -n "$ORIGINAL_LANGUAGE" ]]; then
+			preferred_audio_lang="$ORIGINAL_LANGUAGE"
+		fi
 
-		    # Adjust bit depth based on user preferences
-		    if [[ "$DOWNGRADE_12BIT_TO_10BIT" == "true" && "$bit_depth" == "12" ]]; then
-			    bit_depth="10"
-		    fi
-		    if [[ "$UPGRADE_8BIT_TO_10BIT" == "true" && "$bit_depth" == "8" ]]; then
-			    bit_depth="10"
-		    fi
+		IFS='|' read -r default_audio_idx default_audio_lang <<< "$(get_audio_track_info "$source_file" "$preferred_audio_lang")"
 
-		    # Choose encoder based on video characteristics
-		    actual_codec=""
-		    if [[ "$VIDEO_CODEC" == "auto" ]]; then
-			    actual_codec=$(should_use_software_encoder "$source_file")
-		    else
-			    actual_codec="$VIDEO_CODEC"
-		    fi
+		# Check if default audio needs container-specific PCM conversion
+		disp_num_audio=$(count_streams "$source_file" a)
+		if [[ $disp_num_audio -eq 0 ]]; then
+			echo -e "${YELLOW}    Audio: none${RESET}"
+		elif needs_audio_remux "$source_file" "$default_audio_idx"; then
+			disp_src_acodec=$(get_audio_codec_name "$source_file" "$default_audio_idx")
+			echo -e "${CYAN}    Audio: Track $default_audio_idx ($default_audio_lang) default [${disp_src_acodec} → FLAC]${RESET}"
+		else
+			echo -e "${CYAN}    Audio: Track $default_audio_idx ($default_audio_lang) default${RESET}"
+		fi
 
-		    # Determine profile based on bit depth
-		    if [[ "$bit_depth" == "12" ]]; then
-			    detected_profile="main12"
-		    elif [[ "$bit_depth" == "10" ]]; then
-			    detected_profile="main10"
-		    else
-			    detected_profile="main"
-		    fi
+		# Resolve the default subtitle once here, for both the line below and the
+		# build call (so the tracks aren't classified/sampled twice per episode).
+		sub_default_spec=$(select_default_subtitle "$source_file" "$default_audio_lang" "$LANGUAGE")
+		IFS='|' read -r sub_default_idx sub_default_kind <<< "$sub_default_spec"
+		if [[ "$sub_default_idx" != "-1" ]]; then
+			if [[ "$sub_default_kind" == "forced" ]]; then
+				echo -e "${CYAN}    Subs: Track $sub_default_idx ($LANGUAGE) forced${RESET}"
+			else
+				echo -e "${CYAN}    Subs: Track $sub_default_idx ($LANGUAGE) default${RESET}"
+			fi
+		fi
 
-		    echo "    Bit depth: ${bit_depth}-bit, Encoder: $actual_codec, Profile: $detected_profile"
-	    fi
+		if [[ "$COPY_ONLY" == "true" ]]; then
+			CURRENT_OPERATION="Remuxing episode $ep_index"
+		else
+			CURRENT_OPERATION="Encoding episode $ep_index"
+		fi
 
-	    CURRENT_OPERATION="Analyzing audio and subtitles"
+		# Encode/remux to a scratch ".part" file and rename into place only on
+		# success, so an interrupt or failure never leaves a truncated episode
+		# that the next run's "already exists" check would skip as finished.
+		tmp_output="${output_file}.part"
+		rm -f "$tmp_output" 2>/dev/null || true
+		PARTIAL_OUTPUT="$tmp_output"
 
-	    # Get audio track info for display
-	    preferred_audio_lang=""
-	    if [[ "$PREFER_ORIGINAL" == "true" && -n "$ORIGINAL_LANGUAGE" ]]; then
-		    preferred_audio_lang="$ORIGINAL_LANGUAGE"
-	    fi
+		# Build and execute the ffmpeg command (array form, no eval). Pass the
+		# subtitle decision we already resolved so build doesn't redo it. A
+		# failed hardware encode is retried once in software; any other failure
+		# ends the run with ffmpeg's exit status.
+		build_ffmpeg_command "$source_file" "$tmp_output" "$input_opts" "$sub_default_spec"
+		run_ffmpeg_with_fallback "$source_file" "$tmp_output" "$input_opts" "$sub_default_spec"
 
-	    IFS='|' read -r default_audio_idx default_audio_lang <<< "$(get_audio_track_info "$source_file" "$preferred_audio_lang")"
+		# Success — promote the scratch file to the final name atomically
+		mv -f "$tmp_output" "$output_file"
+		PARTIAL_OUTPUT=""
 
-	    # Check if default audio needs container-specific PCM conversion
-	    disp_num_audio=$(count_streams "$source_file" a)
-	    if [[ $disp_num_audio -eq 0 ]]; then
-		    echo -e "${YELLOW}    Audio: none${RESET}"
-	    elif needs_audio_remux "$source_file" "$default_audio_idx"; then
-		    disp_src_acodec=$(get_audio_codec_name "$source_file" "$default_audio_idx")
-		    echo -e "${CYAN}    Audio: Track $default_audio_idx ($default_audio_lang) default [${disp_src_acodec} → FLAC]${RESET}"
-	    else
-		    echo -e "${CYAN}    Audio: Track $default_audio_idx ($default_audio_lang) default${RESET}"
-	    fi
-
-	    # Resolve the default subtitle once here, for both the line below and the
-	    # build call (so the tracks aren't classified/sampled twice per episode).
-	    sub_default_spec=$(select_default_subtitle "$source_file" "$default_audio_lang" "$LANGUAGE")
-	    IFS='|' read -r sub_default_idx sub_default_kind <<< "$sub_default_spec"
-	    if [[ "$sub_default_idx" != "-1" ]]; then
-		    if [[ "$sub_default_kind" == "forced" ]]; then
-			    echo -e "${CYAN}    Subs: Track $sub_default_idx ($LANGUAGE) forced${RESET}"
-		    else
-			    echo -e "${CYAN}    Subs: Track $sub_default_idx ($LANGUAGE) default${RESET}"
-		    fi
-	    fi
-
-	    if [[ "$COPY_ONLY" == "true" ]]; then
-		    CURRENT_OPERATION="Remuxing episode $ep_index"
-	    else
-		    CURRENT_OPERATION="Encoding episode $ep_index"
-	    fi
-
-	    # Encode/remux to a scratch ".part" file and rename into place only on
-	    # success, so an interrupt or failure never leaves a truncated episode
-	    # that the next run's "already exists" check would skip as finished.
-	    tmp_output="${output_file}.part"
-	    rm -f "$tmp_output" 2>/dev/null || true
-	    PARTIAL_OUTPUT="$tmp_output"
-
-	    # Build and execute the ffmpeg command (array form, no eval). Pass the
-	    # subtitle decision we already resolved so build doesn't redo it.
-	    build_ffmpeg_command "$source_file" "$tmp_output" "$input_opts" "$sub_default_spec"
-	    ffmpeg_rc=0
-	    "${FFMPEG_CMD[@]}" || ffmpeg_rc=$?
-
-	    if [[ $ffmpeg_rc -ne 0 ]]; then
-		    # A filtergraph ending in hwupload cannot be rebuilt mid-stream. When
-		    # a source changes parameters partway through a file, ffmpeg
-		    # re-negotiates formats and has no way to bridge VAAPI surfaces back
-		    # to a software scaler, so the graph dies with "Error reinitializing
-		    # filters". Software encoding has no hardware boundary in the graph
-		    # and reinitializes cleanly, so retry there once rather than losing
-		    # the episode and aborting a multi-disc run.
-		    ffmpeg_cmd_str=" ${FFMPEG_CMD[*]} "
-		    if [[ "$COPY_ONLY" != "true" && "$SOFTWARE_RETRY" != "true" \
-			    && "$ffmpeg_cmd_str" == *" hevc_vaapi "* ]]; then
-						echo -e "${YELLOW}    Hardware encode failed (exit ${ffmpeg_rc}) — retrying with software encoder${RESET}"
-						rm -f "$tmp_output" 2>/dev/null || true
-						SOFTWARE_RETRY="true"
-						build_ffmpeg_command "$source_file" "$tmp_output" "$input_opts" "$sub_default_spec"
-						"${FFMPEG_CMD[@]}"
-						SOFTWARE_RETRY="false"
-						SOFTWARE_RETRY_COUNT=$((SOFTWARE_RETRY_COUNT + 1))
-					else
-						SOFTWARE_RETRY="false"
-						error_handler ${LINENO} "\"\${FFMPEG_CMD[@]}\""
-		    fi
-	    fi
-
-	    # Success — promote the scratch file to the final name atomically
-	    mv -f "$tmp_output" "$output_file"
-	    PARTIAL_OUTPUT=""
-
-	    echo "    Complete!"
-	    echo ""
-	    [[ "$parsed_ep_num" -ge 0 ]] && ep_index=$((ep_index + 1))
-    done
+		echo "    Complete!"
+		echo ""
+		[[ "$parsed_ep_num" -ge 0 ]] && ep_index=$((ep_index + 1))
+	done
 
     echo -e "${GREEN}Season $SEASON_NUM complete!${RESET}"
     echo ""
 done
 
+# Finding nothing to process is a failure, not a quiet success — a wrapper
+# or scheduled job should notice a layout the script didn't understand.
+if [[ $EPISODES_FOUND -eq 0 ]]; then
+	echo -e "${RED}Error: No episodes found to process under $SOURCE_DIR${RESET}"
+	echo "Check the layout (see --help, CONTENT DETECTION) or pass -t/-s explicitly."
+	exit 1
+fi
+echo -e "${GREEN}All seasons complete!${RESET}"
+fi
+
 if [[ $SOFTWARE_RETRY_COUNT -gt 0 ]]; then
-	echo -e "${YELLOW}Note: ${SOFTWARE_RETRY_COUNT} episode(s) fell back to software encoding after the hardware path failed.${RESET}"
+	echo -e "${YELLOW}Note: ${SOFTWARE_RETRY_COUNT} file(s) fell back to software encoding after the hardware path failed.${RESET}"
 	echo -e "${YELLOW}      Isolated cases usually mean a source changes parameters mid-file. If this is${RESET}"
 	echo -e "${YELLOW}      happening on every file, check the hardware path with 'vainfo'.${RESET}"
 	echo ""
-fi
-echo -e "${GREEN}All seasons complete!${RESET}"
 fi
 
 CURRENT_OPERATION=""
