@@ -4082,7 +4082,12 @@ build_ffmpeg_command() {
 			echo -e "    ${BOLD}Rate:${RESET}        ${kbps} kbps average, two-pass" >&2
 
 			# Pass 1: video only, same filters and encoder settings, no output.
-			# x265's slow-firstpass default keeps the analysis quick.
+			# Turbo first pass: x265 defaults to slow-firstpass, i.e. running
+			# pass 1 at the full settings. With it off, pass 1 drops to fast
+			# analysis (rd 2, one reference, dia motion search, no rect/amp
+			# partitions) at the cost of slightly less exact statistics. The
+			# saving grows with the preset: ~15% of pass 1 at medium, more at
+			# slow and slower, where full-settings analysis is most wasted.
 			FFMPEG_PASS1_CMD=("${prefix_arr[@]}" ffmpeg -hide_banner -loglevel "$encode_loglevel" -stats)
 			[[ -t 0 ]] || FFMPEG_PASS1_CMD+=(-nostdin)
 			FFMPEG_PASS1_CMD+=("${probe_args[@]}" "${input_arr[@]}" -i "$source_file" -map 0:V:0 -an -sn -dn)
@@ -4090,7 +4095,7 @@ build_ffmpeg_command() {
 			[[ -n "$X265_TUNE" ]] && FFMPEG_PASS1_CMD+=(-tune "$X265_TUNE")
 			FFMPEG_PASS1_CMD+=(-b:v "${kbps}k" -pix_fmt "$pix_fmt")
 			[[ -n "$vf" ]] && FFMPEG_PASS1_CMD+=(-vf "$vf")
-			FFMPEG_PASS1_CMD+=(-x265-params "${x265_params}:pass=1:stats=${stats_file}")
+			FFMPEG_PASS1_CMD+=(-x265-params "${x265_params}:pass=1:slow-firstpass=0:stats=${stats_file}")
 			[[ "$vf" == *mpdecimate* ]] && FFMPEG_PASS1_CMD+=(-fps_mode vfr)
 			FFMPEG_PASS1_CMD+=(-f null -)
 
