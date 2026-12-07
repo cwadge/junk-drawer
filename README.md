@@ -18,14 +18,14 @@ A collection of miscellaneous resources for Linux gaming and system tasks. Many 
 | Multimedia | [yt-music-dl.sh](yt-music-dl.sh) | Download purchased YouTube Music content with the correct structure |
 
 ## Installation
-Clone the whole repo:
+Clone the repo:
 ```bash
 git clone https://github.com/cwadge/junk-drawer.git
 ```
 
 or download an individual script:
 ```bash
-wget https://raw.githubusercontent.com/cwadge/junk-drawer/main/set-rdna-oc-fan.sh
+wget https://raw.githubusercontent.com/cwadge/junk-drawer/main/yt-music-dl.sh
 ```
 
 You could also download & install with a one-liner:
