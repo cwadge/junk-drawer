@@ -32,6 +32,21 @@ MINIMAL_TAGS=false     # write only title/artist/album/date/track/genre + cover
 # config file. Declared here so it always exists as an array. See CONFIG FILE.
 declare -a YTDLP_EXTRA=()
 
+# JavaScript runtimes to enable on top of yt-dlp's default (deno). Naming one
+# that isn't installed costs nothing: yt-dlp skips absent binaries, marks
+# too-old ones unsupported, and picks among the rest in its own priority order
+# (deno > node > quickjs). Bun is left out on purpose: it's deprecated upstream
+# and the only runtime that runs the solver scripts with no sandbox at all.
+declare -a JS_RUNTIMES=(node quickjs)
+
+# How stale yt-dlp may get before the preflight nags. YouTube changes often
+# enough that a few months is usually the difference between working and not.
+YTDLP_MAX_AGE_DAYS=60
+
+# When yt-dlp lacks its challenge solver scripts (yt-dlp-ejs), let it fetch
+# them from yt-dlp's own GitHub repo. See the preflight for why this is safe.
+EJS_AUTO_FETCH=true
+
 # YouTube Music internal API — update these if artist resolution starts failing
 YTM_API_KEY="AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30"   # baked into YTM web app JS
 YTM_CLIENT_VER="1.20231101.01.00"
@@ -116,6 +131,7 @@ ${BLD}CONFIG FILE${RST}
     NO_ALBUM_DIR=true      # revert to per-track artist/album paths
     ALBUM_DIR_YEAR=false   # revert to bare album names, no "(YYYY)" suffix
     MINIMAL_TAGS=true      # strip everything but the core music tags
+    EJS_AUTO_FETCH=false   # never fetch solver scripts from GitHub
 
   YTDLP_EXTRA is a bash array appended verbatim to every yt-dlp call, after
   everything this script builds, so it can also override earlier arguments.
@@ -129,6 +145,12 @@ ${BLD}CONFIG FILE${RST}
 
     # throttle harder, or pin a client set
     YTDLP_EXTRA=(--limit-rate 500K --extractor-args "youtube:player_client=default,tv")
+
+  JS_RUNTIMES is a bash array of extra JavaScript runtimes to enable (default:
+  node quickjs; deno is always on). Point one at a specific binary with
+  name:path, or set it empty to use deno only:
+
+    JS_RUNTIMES=(node:/opt/node22/bin/node quickjs)
 
 ${BLD}EXAMPLES${RST}
   # Artist page (all albums — resolved automatically via YouTube Music API)
@@ -152,6 +174,21 @@ ${BLD}EXAMPLES${RST}
   $(basename "$0") --dry-run 'https://music.youtube.com/browse/MPADxxx'
 
 ${BLD}NOTES${RST}
+  • YouTube hides its stream URLs behind JavaScript challenges, which yt-dlp
+    solves by running its EJS scripts in an external runtime: Deno, Node 22+
+    or QuickJS. Without one, formats go missing or downloads fail outright.
+    Every run starts with a quick check of yt-dlp's version, runtime and
+    solver scripts. If the solver scripts (yt-dlp-ejs) aren't installed,
+    yt-dlp is allowed to fetch them from github.com/yt-dlp/ejs; the download
+    is verified against hashes built into yt-dlp and cached, so it happens
+    once per solver version. EJS_AUTO_FETCH=false turns that off. Runtimes
+    are never installed automatically; the check names the command to run.
+    Easiest per platform:
+      Debian 13+   sudo apt install quickjs   (Debian's nodejs is too old)
+      Arch         sudo pacman -S deno
+      macOS        brew install deno
+      Other        Deno from https://deno.com
+    See https://github.com/yt-dlp/yt-dlp/wiki/EJS for the full story.
   • Cookies are off by default, and turning them on has a cost. When yt-dlp is
     authenticated and the URL is a music.youtube.com one, it appends the
     web_music client unconditionally — the exclusion syntax can't remove it,
@@ -262,6 +299,147 @@ for cmd in yt-dlp ffmpeg curl jq; do
 done
 [[ ${#missing[@]} -eq 0 ]] || die "Missing required tools: ${missing[*]}"
 
+# ── yt-dlp preflight ──────────────────────────────────────────────────────────
+#
+# A bare `yt-dlp -v` prints a debug header (version, install method, optional
+# libraries, JS runtimes) and exits without touching the network. One read of
+# it catches the three things that break YouTube downloads before any track
+# fails: a stale yt-dlp, no usable JS runtime, and missing solver scripts.
+# Findings are collected here and printed with the rest of the run summary.
+
+JS_ARGS=()
+for _rt in ${JS_RUNTIMES[@]+"${JS_RUNTIMES[@]}"}; do
+    JS_ARGS+=(--js-runtimes "$_rt")
+done
+unset _rt
+
+PF_INFO=()
+PF_WARN=()
+
+# Best single install command for a JS runtime on this machine.
+_js_install_hint() {
+    local id="" like="" ver=""
+    if [[ "$(uname -s)" == Darwin ]]; then
+        echo "brew install deno"; return
+    fi
+    if [[ -r /etc/os-release ]]; then
+        # A non-whitespace separator, so an empty ID_LIKE doesn't collapse
+        # into its neighbours the way consecutive tabs would.
+        IFS='|' read -r id like ver < <(
+            # shellcheck source=/dev/null
+            . /etc/os-release
+            printf '%s|%s|%s\n' "${ID-}" "${ID_LIKE-}" "${VERSION_ID-}"
+        )
+    fi
+    if [[ "$id" == arch || " $like " == *" arch "* ]]; then
+        echo "sudo pacman -S deno"
+    # Debian 13's quickjs (2025.04.26) is the first fast enough to be useful;
+    # its nodejs (20.x) is below yt-dlp's floor. Testing/sid have no VERSION_ID.
+    elif [[ "$id" == debian && ( -z "$ver" || ( "$ver" =~ ^[0-9]+$ && "$ver" -ge 13 ) ) ]]; then
+        echo "sudo apt install quickjs"
+    else
+        echo "install Deno from https://deno.com"
+    fi
+}
+
+# Best single update command for yt-dlp, by the install method it reports.
+_ytdlp_update_hint() {
+    case "$1" in
+        pip)              echo "pip install -U \"yt-dlp[default]\"  (or: pipx upgrade yt-dlp)" ;;
+        zip|*exe|macos*)  echo "yt-dlp -U  (prefix sudo if it lives in a system directory)" ;;
+        *)                echo "update it through whatever installed it" ;;
+    esac
+}
+
+ytdlp_preflight() {
+    local hdr line method="" ver="" rel age rt name chosen=""
+    local -a listed=() usable=()
+
+    # Exits non-zero for lack of a URL; only the header matters.
+    hdr=$(yt-dlp ${JS_ARGS[@]+"${JS_ARGS[@]}"} -v 2>&1) || true
+
+    # Releases before EJS support reject --js-runtimes outright, so passing it
+    # would fail every download. Drop it and ask for the header again.
+    if [[ "$hdr" != *"[debug] JS runtimes:"* ]]; then
+        JS_ARGS=()
+        hdr=$(yt-dlp -v 2>&1) || true
+    fi
+
+    line=$(grep -m1 '^\[debug\] yt-dlp version' <<< "$hdr") || true
+    [[ "$line" =~ \(([^()]+)\)$ ]] && method="${BASH_REMATCH[1]}"
+    if [[ "$line" =~ ([0-9]{4})\.([0-9]{2})\.([0-9]{2}) ]]; then
+        ver="${BASH_REMATCH[0]}"
+        PF_INFO+=("yt-dlp     : ${ver}${method:+ ($method)}")
+    fi
+
+    # Too old to know about JS runtimes: updating is the only fix, and the
+    # runtime and solver-script checks below would just be noise until then.
+    if [[ "$hdr" != *"[debug] JS runtimes:"* ]]; then
+        PF_WARN+=("This yt-dlp predates YouTube's JavaScript challenges and will likely fail. Fix:"
+                  "    $(_ytdlp_update_hint "$method")")
+        return
+    fi
+
+    # GNU date only; elsewhere the age check is skipped rather than guessed.
+    if [[ -n "$ver" ]] && rel=$(date -d "${ver//./-}" +%s 2>/dev/null); then
+        age=$(( ( $(date +%s) - rel ) / 86400 ))
+        if (( age > YTDLP_MAX_AGE_DAYS )); then
+            PF_WARN+=("yt-dlp is ${age} days old — YouTube changes often, so update it first:"
+                      "    $(_ytdlp_update_hint "$method")")
+        fi
+    fi
+
+    # "JS runtimes: bun-1.4.4, node-22.23.5" (alphabetical) or "none"; entries
+    # below yt-dlp's minimum carry an "(unsupported)" suffix.
+    line=$(grep -m1 '^\[debug\] JS runtimes:' <<< "$hdr") || true
+    IFS=',' read -ra listed <<< "${line#*: }"
+    for rt in ${listed[@]+"${listed[@]}"}; do
+        rt="${rt# }"
+        [[ -z "$rt" || "$rt" == none || "$rt" == *unsupported* ]] && continue
+        usable+=("$rt")
+    done
+    # Report the one yt-dlp will actually use, by its own priority order.
+    for name in deno node quickjs bun; do
+        for rt in ${usable[@]+"${usable[@]}"}; do
+            [[ "$rt" == "$name"-* ]] && { chosen="$rt"; break 2; }
+        done
+    done
+
+    if [[ -n "$chosen" ]]; then
+        PF_INFO+=("JS runtime : ${chosen}")
+    else
+        PF_WARN+=("No usable JavaScript runtime — expect missing formats or failed tracks. Fix:"
+                  "    $(_js_install_hint)")
+        [[ "$line" == *unsupported* ]] && \
+            PF_WARN+=("    (found ${line#*: }, which is too old to use)")
+    fi
+
+    # The solver scripts ship inside official binaries and yt-dlp[default];
+    # bare pip installs and some distro packages lack them. yt-dlp then looks
+    # in its cache, then fetches from github.com/yt-dlp/ejs, but only when
+    # allowed to. The fetch is checked against hashes pinned inside yt-dlp, so
+    # it trusts nothing yt-dlp itself doesn't. Once cached, later runs never
+    # reach the network, which is why the flag goes on every run rather than
+    # just the first: when an upgraded yt-dlp wants a newer solver, it discards
+    # the stale cached copy and needs the permission again to replace it.
+    if [[ "$hdr" =~ yt_dlp_ejs-([0-9][0-9.]*) ]]; then
+        PF_INFO+=("Solver     : yt-dlp-ejs ${BASH_REMATCH[1]} (installed)")
+    elif [[ "${YTDLP_EXTRA[*]-}" == *remote-components* ]]; then
+        :   # the caller chose a source in YTDLP_EXTRA; leave it alone
+    elif $EJS_AUTO_FETCH; then
+        JS_ARGS+=(--remote-components ejs:github)
+        PF_INFO+=("Solver     : from github.com/yt-dlp/ejs (yt-dlp-ejs not installed; cached after first use)")
+    elif [[ "$method" == pip ]]; then
+        PF_WARN+=("yt-dlp's challenge solver scripts (yt-dlp-ejs) aren't installed. Fix:"
+                  "    pip install -U \"yt-dlp[default]\"")
+    else
+        PF_WARN+=("yt-dlp's challenge solver scripts (yt-dlp-ejs) aren't installed and"
+                  "    EJS_AUTO_FETCH is off. Set EJS_AUTO_FETCH=true in ${CONFIG_FILE}")
+    fi
+}
+
+ytdlp_preflight
+
 # ── Build yt-dlp argument array ───────────────────────────────────────────────
 #
 # The filename portion is per-track; the directory portion is decided per
@@ -278,13 +456,15 @@ TRACK_TMPL="%(track_number,playlist_index|00)02d - %(title)s.%(ext)s"
 LOOSE_TMPL="${OUTDIR}/%(artist,uploader)s/%(album,playlist)s/${TRACK_TMPL}"
 
 # Auth. An empty BROWSER sends no cookies; see the note on authentication and
-# audio formats in the defaults block. The album probe reuses this array so both
-# halves of a run present the same identity to YouTube.
+# audio formats in the defaults block. The album probe reuses this array (and
+# JS_ARGS, since runtime availability also steers client choice) so both halves
+# of a run present the same identity to YouTube.
 COOKIE_ARGS=()
 [[ -n "$BROWSER" ]] && COOKIE_ARGS=(--cookies-from-browser "$BROWSER")
 
 YTDLP_ARGS=(
     ${COOKIE_ARGS[@]+"${COOKIE_ARGS[@]}"}
+    ${JS_ARGS[@]+"${JS_ARGS[@]}"}
 
     # Resilience — don't abort the whole artist on one bad track
     --ignore-errors
@@ -546,6 +726,7 @@ _sanitize() {
 album_dir() {
     local url="$1" line
     line=$(yt-dlp ${COOKIE_ARGS[@]+"${COOKIE_ARGS[@]}"} \
+                  ${JS_ARGS[@]+"${JS_ARGS[@]}"} \
                   --ignore-no-formats-error \
                   --playlist-items 1 --skip-download --no-warnings \
                   --print "%(album_artist,artist,playlist_uploader,uploader|)s"$'\t'"%(album,playlist_title,playlist|)s"$'\t'"%(release_year|)s" \
@@ -559,10 +740,13 @@ info "Output dir : ${OUTDIR}"
 info "Cookies    : ${BROWSER:-none}"
 info "Codec      : ${CODEC}"
 info "URLs       : ${#URLS[@]}"
+for _l in ${PF_INFO[@]+"${PF_INFO[@]}"}; do info "$_l"; done
 [[ ${#YTDLP_EXTRA[@]} -gt 0 ]] && info "Extra args : ${YTDLP_EXTRA[*]}"
 $NO_CROP  && warn "Thumbnail crop disabled — art will be 16:9 padded"
 $MINIMAL_TAGS && info "Tags       : minimal (title/artist/albumartist/album/date/track/genre + cover)"
 $DRY_RUN  && warn "DRY RUN — nothing will be downloaded"
+for _l in ${PF_WARN[@]+"${PF_WARN[@]}"}; do warn "$_l"; done
+unset _l
 
 # Cookies plus a music.youtube.com URL is the combination that loses the
 # audio-only formats, so flag it before the first track rather than after the
