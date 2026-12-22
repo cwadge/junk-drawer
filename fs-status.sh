@@ -63,7 +63,13 @@ declare -a SVC_UNITS=()
 declare -A _SVC_ACTIVE=() _SVC_ENABLED=() _SVC_START=() _TS_CACHE=()
 declare -A _ARC=()
 _ARC_PREV_SET=0 _ARC_PREV_H=0 _ARC_PREV_M=0 _L2_PREV_H=0 _L2_PREV_M=0
-_ARC_NOW_PM=-1 _L2_NOW_PM=-1
+_ARC_NOW_PM=-2 _L2_NOW_PM=-2      # per-mille; -1 = no lookups, -2 = no baseline yet
+# Rolling hit rates: one counter sample per _HIST_STEP seconds, kept for
+# _HIST_SPAN.  A few seconds is the right window on a busy pool, but on a quiet
+# one the L2ARC can go minutes between lookups and would always read "idle".
+_HIST_STEP=60 _HIST_SPAN=3600
+declare -a _ARC_HIST=()            # "epoch arc_hits arc_misses l2_hits l2_misses"
+_ARC_WIN=0 _ARC_WIN_PM=-1 _L2_WIN_PM=-1 _L2_WIN_N=0
 _RAW_ZPOOL_LIST='' _RAW_ZFS_LIST='' _RAW_MDSTAT='' _RAW_DF=''
 declare -A _MD_MISMATCH=()
 declare -a _DEVS=()
@@ -271,6 +277,11 @@ Polling cadence:
   smartctl is run with -n standby: spun-down drives are not woken.
   Set SMART_INTERVAL_MULT in the config file to change it (default: $DEF_SMART_INTERVAL_MULT).
   SCRUB_WARN_DAYS (default: $DEF_SCRUB_WARN_DAYS) sets when a pool's last scrub turns yellow.
+
+ARC / L2ARC hit rates:
+  Shown for the last refresh interval ("now"), a rolling window of up to an
+  hour, and since boot.  The rolling window fills while the dashboard runs, so
+  it is labelled with its real length (12m, 1h) and is absent from --once.
 
 Resource use:
   The dashboard renices itself (children inherit it) and drops to the lowest
@@ -614,6 +625,25 @@ fmt_rate() {    # $1 = bytes/sec ('' = unknown), $2 = target var (default _FMT)
 	printf -v "${2:-_FMT}" '%s' "$out"
 }
 
+fmt_count() {   # $1 = count, $2 = target var:  950 · 2.3k · 1.4M
+	local c="${1:-0}" out
+	if   (( c >= 1000000 )); then printf -v out '%d.%dM' $(( c / 1000000 )) $(( c % 1000000 / 100000 ))
+	elif (( c >= 1000 ));    then printf -v out '%d.%dk' $(( c / 1000 ))    $(( c % 1000 / 100 ))
+	else                          out=$c
+	fi
+	printf -v "$2" '%s' "$out"
+}
+
+fmt_window() {  # $1 = seconds, $2 = target var:  45s · 12m · 1h · 2h 15m
+	local out h=$(( $1 / 3600 )) m=$(( $1 % 3600 / 60 ))
+	if   (( $1 < 60 )); then out="${1}s"
+	elif (( h == 0 ));  then out="${m}m"
+	elif (( m < 10 ));  then out="${h}h"      # sampling and slow refresh overrun slightly
+	else                     out="${h}h ${m}m"
+	fi
+	printf -v "$2" '%s' "$out"
+}
+
 # Filled/empty bar for a 0–100 percentage.
 _BAR=''
 pct_bar() {     # $1 = pct, $2 = width, $3 = target var, $4 = warn %, $5 = crit %
@@ -736,13 +766,38 @@ svc_uptime() {         # $1 = unit, $2 = target var (default _UPTIME)
 # with whole-second resolution gave ±33% jitter at a 3 s interval.
 # =============================================================================
 
+# Hit rates since the oldest retained sample.  Counters are cumulative, so a
+# pause or a long refresh interval only widens the window; _ARC_WIN holds its
+# real length, which is what the display is labelled with.
+roll_arc_history() {   # $1 = ARC hits, $2 = ARC misses, $3 = L2 hits, $4 = L2 misses
+	local n=${#_ARC_HIST[@]} t=0 h m lh lm dh dm
+	if (( n )); then
+		read -r t h m lh lm <<< "${_ARC_HIST[n-1]}"
+		# Counters or clock went backwards (module reload, time step): start over.
+		(( _NOW < t || $1 < h || $2 < m || $3 < lh || $4 < lm )) && { _ARC_HIST=(); n=0; }
+	fi
+	(( n == 0 || _NOW - t >= _HIST_STEP )) && _ARC_HIST+=("$_NOW $1 $2 $3 $4")
+	# Two tests, not one (( && )): the subscript is expanded before evaluation,
+	# so a missing second sample would be a syntax error.
+	while (( ${#_ARC_HIST[@]} > 1 )) && (( _NOW - ${_ARC_HIST[1]%% *} >= _HIST_SPAN )); do
+		_ARC_HIST=("${_ARC_HIST[@]:1}")
+	done
+
+	read -r t h m lh lm <<< "${_ARC_HIST[0]}"
+	_ARC_WIN=$(( _NOW - t )); _ARC_WIN_PM=-1; _L2_WIN_PM=-1
+	dh=$(( $1 - h )); dm=$(( $2 - m ))
+	(( dh + dm > 0 )) && _ARC_WIN_PM=$(( dh * 1000 / (dh + dm) ))
+	dh=$(( $3 - lh )); dm=$(( $4 - lm )); _L2_WIN_N=$(( dh + dm ))
+	(( _L2_WIN_N > 0 )) && _L2_WIN_PM=$(( dh * 1000 / _L2_WIN_N ))
+}
+
 fetch_zfs() {
 	local f='/proc/spl/kstat/zfs/arcstats' an at av
 	_ARC=()
 	if [[ -r "$f" ]]; then
 		while read -r an at av _; do
 			case "$an" in
-				size|c|c_max|l2_size|l2_asize|l2_hits|l2_misses|\
+				size|c|c_max|l2_size|l2_asize|l2_hits|l2_misses|l2_read_bytes|\
 				demand_data_hits|demand_metadata_hits|\
 				demand_data_misses|demand_metadata_misses)
 					[[ "$av" =~ ^[0-9]+$ ]] && _ARC[$an]=$av ;;
@@ -750,19 +805,21 @@ fetch_zfs() {
 		done 2>/dev/null < "$f"
 	fi
 
-	# Demand-only hit rates (prefetch inflates totals), both since boot and
-	# over the last interval — the boot-wide figure barely moves after a day.
+	# Demand-only hit rates (prefetch inflates totals) over three windows: the
+	# last interval, the last hour, and since boot.
 	local h=$(( ${_ARC[demand_data_hits]:-0} + ${_ARC[demand_metadata_hits]:-0} ))
 	local m=$(( ${_ARC[demand_data_misses]:-0} + ${_ARC[demand_metadata_misses]:-0} ))
 	local l2h=${_ARC[l2_hits]:-0} l2m=${_ARC[l2_misses]:-0} dh dm
-	_ARC_NOW_PM=-1; _L2_NOW_PM=-1
+	_ARC_NOW_PM=-2; _L2_NOW_PM=-2
 	if (( _ARC_PREV_SET )); then
+		_ARC_NOW_PM=-1; _L2_NOW_PM=-1
 		dh=$(( h - _ARC_PREV_H )); dm=$(( m - _ARC_PREV_M ))
 		(( dh >= 0 && dm >= 0 && dh + dm > 0 )) && _ARC_NOW_PM=$(( dh * 1000 / (dh + dm) ))
 		dh=$(( l2h - _L2_PREV_H )); dm=$(( l2m - _L2_PREV_M ))
 		(( dh >= 0 && dm >= 0 && dh + dm > 0 )) && _L2_NOW_PM=$(( dh * 1000 / (dh + dm) ))
 	fi
 	_ARC_PREV_H=$h; _ARC_PREV_M=$m; _L2_PREV_H=$l2h; _L2_PREV_M=$l2m; _ARC_PREV_SET=1
+	roll_arc_history "$h" "$m" "$l2h" "$l2m"
 
 	_RAW_ZPOOL_LIST=$(zpool list -H -p -o name,size,alloc,free,frag,cap,health 2>/dev/null)
 	_RAW_ZFS_LIST=$(zfs list -H -p -o name,used,avail,refer,usedsnap,compressratio,mountpoint 2>/dev/null)
@@ -1269,6 +1326,16 @@ hit_col() {   # $1 = per-mille, $2 = excellent, $3 = good, $4 = cold (whole %) �
 	fi
 }
 
+_HTXT=''
+hit_txt() {   # $1 = per-mille (-1 idle, -2 unknown), $2–$4 = hit_col bands → _HTXT
+	case "$1" in
+		-2) _HTXT="${DIM}—${RESET}" ;;
+		-1) _HTXT="${DIM}idle${RESET}" ;;
+		*)  hit_col "$@"
+		    printf -v _HTXT '%s%d.%d%%%s' "$_PCOL" $(( $1 / 10 )) $(( $1 % 10 )) "$RESET" ;;
+	esac
+}
+
 render_zfs() {
 	slow_note 'status'
 	section_header "ZFS" "OpenZFS Pools & Cache${_SN}" "🗄"
@@ -1277,34 +1344,47 @@ render_zfs() {
 	if (( ${#_ARC[@]} )); then
 		local h=$(( ${_ARC[demand_data_hits]:-0} + ${_ARC[demand_metadata_hits]:-0} ))
 		local m=$(( ${_ARC[demand_data_misses]:-0} + ${_ARC[demand_metadata_misses]:-0} ))
-		local boot_pm=-1 now_txt boot_txt sz mx
+		local boot_pm=-1 now_txt boot_txt='n/a' win='' win_txt='' sz mx
 		(( h + m > 0 )) && boot_pm=$(( h * 1000 / (h + m) ))
+		(( boot_pm >= 0 )) && printf -v boot_txt '%d.%d%%' $(( boot_pm / 10 )) $(( boot_pm % 10 ))
+		# The rolling window appears once it's longer than the live one, and is
+		# labelled with its actual length until a full hour has been collected.
+		(( _ARC_WIN >= _HIST_STEP )) && fmt_window "$_ARC_WIN" win
 		# Cold <50% · Normal 50–90% · Good 90–95% · Excellent ≥95%
-		hit_col "$_ARC_NOW_PM" 95 90 50
-		if (( _ARC_NOW_PM >= 0 )); then printf -v now_txt '%s%d.%d%%%s' "$_PCOL" $(( _ARC_NOW_PM / 10 )) $(( _ARC_NOW_PM % 10 )) "$RESET"
-		else now_txt="${DIM}idle${RESET}"
-		fi
-		if (( boot_pm >= 0 )); then printf -v boot_txt '%d.%d%%' $(( boot_pm / 10 )) $(( boot_pm % 10 ))
-		else boot_txt='n/a'
+		hit_txt "$_ARC_NOW_PM" 95 90 50; now_txt=$_HTXT
+		if [[ -n "$win" ]]; then
+			hit_txt "$_ARC_WIN_PM" 95 90 50; win_txt=" ${DIM}·${RESET} ${_HTXT} ${DIM}${win}${RESET}"
 		fi
 		fmt_bytes "${_ARC[size]:-0}" sz
 		fmt_bytes "${_ARC[c_max]:-${_ARC[c]:-0}}" mx
-		local arc_l=" ${FG_BCYAN}ARC${RESET}    hit ${now_txt} ${DIM}now · ${boot_txt} boot${RESET}   ${DIM}size${RESET} ${FG_WHITE}${sz}${RESET} ${DIM}of${RESET} ${FG_WHITE}${mx}${RESET}"
+		local arc_l=" ${FG_BCYAN}ARC${RESET}    hit ${now_txt} ${DIM}now${RESET}${win_txt} ${DIM}· ${boot_txt} boot${RESET}   ${DIM}size${RESET} ${FG_WHITE}${sz}${RESET} ${DIM}of${RESET} ${FG_WHITE}${mx}${RESET}"
 		local arc_r=''
 		if (( ${_ARC[l2_size]:-0} > 0 )); then
-			local l2h=${_ARC[l2_hits]:-0} l2m=${_ARC[l2_misses]:-0} l2b=-1 l2now l2boot l2s l2a
+			local l2h=${_ARC[l2_hits]:-0} l2m=${_ARC[l2_misses]:-0} l2b=-1 l2now l2boot='n/a'
+			local l2s l2a l2r l2win='' l2look='' cnt
 			(( l2h + l2m > 0 )) && l2b=$(( l2h * 1000 / (l2h + l2m) ))
+			(( l2b >= 0 )) && printf -v l2boot '%d.%d%%' $(( l2b / 10 )) $(( l2b % 10 ))
 			# Cold <10% · Normal 10–40% · Good 40–60% · Excellent >60%
-			hit_col "$_L2_NOW_PM" 61 40 10
-			if (( _L2_NOW_PM >= 0 )); then printf -v l2now '%s%d.%d%%%s' "$_PCOL" $(( _L2_NOW_PM / 10 )) $(( _L2_NOW_PM % 10 )) "$RESET"
-			else l2now="${DIM}idle${RESET}"
+			hit_txt "$_L2_NOW_PM" 61 40 10; l2now=$_HTXT
+			if [[ -n "$win" ]]; then
+				hit_txt "$_L2_WIN_PM" 61 40 10; l2win=" ${DIM}·${RESET} ${_HTXT} ${DIM}${win}${RESET}"
+				# A hit rate over a handful of lookups means little, so show how many.
+				if (( _L2_WIN_N > 0 )); then
+					fmt_count "$_L2_WIN_N" cnt
+					l2look=" ${DIM}(${cnt} lookups)${RESET}"
+					(( _L2_WIN_N == 1 )) && l2look=" ${DIM}(1 lookup)${RESET}"
+				fi
 			fi
-			if (( l2b >= 0 )); then printf -v l2boot '%d.%d%%' $(( l2b / 10 )) $(( l2b % 10 ))
-			else l2boot='n/a'
-			fi
-			fmt_bytes "${_ARC[l2_size]:-0}"  l2s
-			fmt_bytes "${_ARC[l2_asize]:-0}" l2a
-			arc_r=" ${FG_BCYAN}L2ARC${RESET}  hit ${l2now} ${DIM}now · ${l2boot} boot${RESET}   ${DIM}size${RESET} ${FG_WHITE}${l2s}${RESET} ${DIM}(${l2a} on disk)${RESET}"
+			fmt_bytes "${_ARC[l2_size]:-0}"       l2s
+			fmt_bytes "${_ARC[l2_asize]:-0}"      l2a
+			fmt_bytes "${_ARC[l2_read_bytes]:-0}" l2r
+			local l2head=" ${FG_BCYAN}L2ARC${RESET}  hit ${l2now} ${DIM}now${RESET}${l2win}"
+			local l2size="   ${DIM}size${RESET} ${FG_WHITE}${l2s}${RESET}"
+			arc_r="${l2head}${l2look} ${DIM}· ${l2boot} boot (${l2r} served)${RESET}${l2size} ${DIM}(${l2a} on disk)${RESET}"
+			# Too long even for a line of its own: drop the parentheticals.
+			vis_width "$arc_r"
+			[[ "$_PLAIN" != "true" ]] && (( _VW + 2 > INNER_WIDTH )) \
+				&& arc_r="${l2head} ${DIM}· ${l2boot} boot${RESET}${l2size}"
 		fi
 		inner_rule dash
 		pair_or_stack "$arc_l" "$arc_r"
